@@ -190,6 +190,19 @@ enum SharedKeychain {
             trust: .init(signingPublicKey: pin, expected: expected))
     }
 
+    /// Bounded shared wire decoder. Independent expected context and the
+    /// local persisted pin are required; no Keychain claim or profile write.
+    static func verifyEnrollmentReceiptEnvelope(_ wire: Data,
+        expected: MacEnrollmentAddressReceipt.Expected) throws -> VerifiedEnrollmentReceiptPolicy.Verified {
+        guard (1...MacSignedEnrollmentReceipt.maxWireBytes).contains(wire.count) else {
+            throw VerifiedEnrollmentReceiptPolicy.ClaimError.invalidReceipt
+        }
+        let pin = try existingEnrollmentSigningPin(server: expected.serverPublicKey,
+                                                   client: expected.clientPublicKey)
+        return try MacSignedEnrollmentReceipt.verifyWire(wire,
+            trust: .init(signingPublicKey: pin, expected: expected))
+    }
+
     /// Future authenticated client transaction owner only. No UI or tunnel
     /// caller. The independently pinned signing identity and expected
     /// receipt context must already have been established out of band.

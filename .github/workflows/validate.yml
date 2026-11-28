@@ -443,7 +443,7 @@ jobs:
           swiftc -swift-version 5 -o "$RUNNER_TEMP/mac-enrollment-signer-tests" \
             Shared/CanonicalWireGuardPublicKeyPolicy.swift Shared/UniqueFlatJSONObjectPolicy.swift \
             Shared/IPhonePairingImportPolicy.swift Shared/MacPeerAddressAllocationPolicy.swift \
-            Shared/MacPeerPublicInventory.swift Shared/VerifiedEnrollmentReceiptPolicy.swift \
+            Shared/MacPeerPublicInventory.swift Shared/VerifiedEnrollmentReceiptPolicy.swift Shared/MacSignedEnrollmentReceipt.swift \
             macos/AgentMac/MacEnrollmentSignerPolicy.swift macos/AgentMac/MacEnrollmentReceiptIssuer.swift \
             Tests/build/mac_enrollment_signer_smoke.swift
           "$RUNNER_TEMP/mac-enrollment-signer-tests"
@@ -454,7 +454,7 @@ jobs:
           swiftc -swift-version 5 -o "$RUNNER_TEMP/mac-enrollment-receipt-issuer-tests" \
             Shared/CanonicalWireGuardPublicKeyPolicy.swift Shared/UniqueFlatJSONObjectPolicy.swift \
             Shared/IPhonePairingImportPolicy.swift Shared/MacPeerAddressAllocationPolicy.swift \
-            Shared/MacPeerPublicInventory.swift Shared/VerifiedEnrollmentReceiptPolicy.swift \
+            Shared/MacPeerPublicInventory.swift Shared/VerifiedEnrollmentReceiptPolicy.swift Shared/MacSignedEnrollmentReceipt.swift \
             macos/AgentMac/MacEnrollmentSignerPolicy.swift macos/AgentMac/MacEnrollmentReceiptIssuer.swift \
             Tests/build/mac_enrollment_receipt_issuer_smoke.swift
           "$RUNNER_TEMP/mac-enrollment-receipt-issuer-tests"

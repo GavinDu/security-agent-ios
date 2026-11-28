@@ -134,4 +134,58 @@ final class VerifiedEnrollmentReceiptPolicyTests: XCTestCase {
             XCTAssertEqual($0 as? Policy.ClaimError, .missingReadback)
         }
     }
+
+    func testSharedEnvelopeCanonicalVerificationAndOpaqueClaim() throws {
+        let f = try fixture()
+        let receipt = try XCTUnwrap(MacEnrollmentAddressReceipt.decodeUntrusted(f.bytes))
+        let signature = try f.signer.signature(for: Policy.signingMessage(receiptBytes: f.bytes))
+        let envelope = try MacSignedEnrollmentReceipt.make(receipt: receipt, signature: signature,
+            expectedSigner: f.trust.signingPublicKey)
+        let wire = try XCTUnwrap(envelope.canonicalWireBytes())
+        let verified = try MacSignedEnrollmentReceipt.verifyWire(wire, trust: f.trust)
+        XCTAssertEqual(verified.requestID, f.expected.requestID)
+        XCTAssertEqual(verified.signingPublicKey, f.trust.signingPublicKey)
+        var saved: Data?
+        let claimed = try Policy.claim(verified, verifyLocalState: {}, readClaim: { saved },
+            insertIfAbsent: { saved = $0; return .inserted })
+        XCTAssertEqual(claimed.reservation.slot, f.expected.slot)
+        XCTAssertThrowsError(try Policy.claim(verified, verifyLocalState: {}, readClaim: { saved },
+            insertIfAbsent: { _ in XCTFail("duplicate dispatch"); return .inserted }))
+        XCTAssertThrowsError(try MacSignedEnrollmentReceipt.verifyWire(wire, trust: .init(
+            signingPublicKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
+            expected: f.expected)))
+        let wrong = MacEnrollmentAddressReceipt.Expected(requestID: UUID(),
+            transactionID: f.expected.transactionID, serverPublicKey: f.expected.serverPublicKey,
+            clientPublicKey: f.expected.clientPublicKey, rosterEpoch: f.expected.rosterEpoch,
+            revision: f.expected.revision, slot: f.expected.slot)
+        XCTAssertThrowsError(try MacSignedEnrollmentReceipt.verifyWire(wire,
+            trust: .init(signingPublicKey: f.trust.signingPublicKey, expected: wrong)))
+    }
+
+    func testSharedEnvelopeRejectsMalformedNoncanonicalAndInjectedTrust() throws {
+        let f = try fixture()
+        let receipt = try XCTUnwrap(MacEnrollmentAddressReceipt.decodeUntrusted(f.bytes))
+        let envelope = try MacSignedEnrollmentReceipt.make(receipt: receipt,
+            signature: f.signer.signature(for: Policy.signingMessage(receiptBytes: f.bytes)),
+            expectedSigner: f.trust.signingPublicKey)
+        let wire = try XCTUnwrap(envelope.canonicalWireBytes())
+        for bad in [Data(), Data(repeating: 0, count: 4097), Data(wire.dropLast()), Data(" ".utf8) + wire] {
+            XCTAssertThrowsError(try MacSignedEnrollmentReceipt.verifyWire(bad, trust: f.trust))
+        }
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: wire) as? [String: Any])
+        object["signingPublicKey"] = f.trust.signingPublicKey.base64EncodedString()
+        let injected = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        XCTAssertThrowsError(try MacSignedEnrollmentReceipt.verifyWire(injected, trust: f.trust))
+        object.removeValue(forKey: "signingPublicKey")
+        object["version"] = 2
+        XCTAssertThrowsError(try MacSignedEnrollmentReceipt.verifyWire(
+            JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]), trust: f.trust))
+        object["version"] = 1
+        object["signature"] = Data(repeating: 0, count: 64).base64EncodedString()
+        XCTAssertThrowsError(try MacSignedEnrollmentReceipt.verifyWire(
+            JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]), trust: f.trust))
+        // Canonical bytes must not silently accept duplicate JSON keys.
+        let duplicate = Data(("{\"version\":1," + String(decoding: wire.dropFirst(), as: UTF8.self)).utf8)
+        XCTAssertThrowsError(try MacSignedEnrollmentReceipt.verifyWire(duplicate, trust: f.trust))
+    }
 }
