@@ -743,3 +743,35 @@ struct MacEnrollmentAddressReceipt: Codable, Equatable, Sendable {
         rosterEpoch == expected.rosterEpoch && revision == expected.revision && slot == expected.slot
     }
 }
+
+
+/// Structural eligibility for signing under an independently authenticated
+/// replay lease. Never construct from a candidate returned after release.
+/// Only the real owner can establish lease provenance and exclusion.
+struct MacEnrollmentReceiptEligibility: Equatable {
+    let receipt: MacEnrollmentAddressReceipt
+    private init(_ receipt: MacEnrollmentAddressReceipt) { self.receipt = receipt }
+
+    static func current(record: MacPeerRosterRecord, lease: MacPeerMutationLease,
+                        observation: MacPeerMutationObservation) -> Self? {
+        guard record.isValid, record.pending == nil,
+              MacEnrollmentAddressReceipt.validID(lease.id),
+              MacEnrollmentAddressReceipt.validID(lease.daemonGeneration),
+              lease.serverPublicKey == record.serverPublicKey,
+              observation.lease == lease, observation.transactionID == nil,
+              observation.inventory.serverPublicKey == record.serverPublicKey,
+              observation.inventory.peers == record.current.peers,
+              case let .enroll(requestID, prior, client) = lease.intent,
+              let ledger = record.enrollmentLedger, let receipt = ledger.latestReceipt,
+              ledger.usedRequestIDs.last == requestID, receipt.requestID == requestID,
+              receipt.clientPublicKey == client, receipt.rosterEpoch == prior.epoch,
+              prior.revision < UInt64.max, receipt.revision == prior.revision + 1,
+              MacPeerRosterCoordinator.canonicalRoster(prior.peers) == prior.peers,
+              !prior.peers.contains(where: { $0.publicKey == record.serverPublicKey }),
+              MacPeerAddressAllocationPolicy.nextReservation(publicKey: client,
+                  existing: prior.peers) == receipt.publicReservation,
+              record.current.peers == (prior.peers + [receipt.publicReservation]).sorted(by: { $0.slot < $1.slot })
+              else { return nil }
+        return Self(receipt)
+    }
+}
