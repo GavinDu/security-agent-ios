@@ -47,4 +47,11 @@ enum MacEnrollmentSignerStore {
         try MacEnrollmentSignerPolicy.existing(server: server, expectedSigner: expectedSigner,
             readVerifiedServer: readVerifiedServer, readRecord: { try read(server) })
     }
+
+    /// Future trusted owner only; no dashboard or arbitrary sign caller.
+    static func sign(_ eligible: MacEnrollmentReceiptEligibility, expectedSigner: Data)
+        throws -> MacSignedEnrollmentReceipt {
+        try MacEnrollmentSignerPolicy.sign(eligible, expectedSigner: expectedSigner,
+            readRecord: { try read(eligible.receipt.serverPublicKey) })
+    }
 }

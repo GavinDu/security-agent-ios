@@ -7,7 +7,7 @@ import CryptoKit
 enum MacEnrollmentSignerPolicy {
     enum Failure: Error, Equatable {
         case invalidServer, serverChanged, invalidRecord, missingSigner
-        case conflictingSigner, missingReadback
+        case conflictingSigner, missingReadback, invalidReceipt
     }
     struct PublicIdentity: Equatable {
         let serverPublicKey: String
@@ -82,5 +82,25 @@ enum MacEnrollmentSignerPolicy {
         guard identity.signingPublicKey == expectedSigner else { throw Failure.conflictingSigner }
         try checkServer(server, readVerifiedServer)
         return identity
+    }
+
+    /// Only a structurally eligible committed receipt; caller must retain
+    /// the authenticated replay lease through signing and revalidation.
+    /// No general-purpose signing or secret export API.
+    static func sign(_ eligible: MacEnrollmentReceiptEligibility, expectedSigner: Data,
+                     readRecord: () throws -> Data?) throws -> MacSignedEnrollmentReceipt {
+        let receipt = eligible.receipt
+        let server = receipt.serverPublicKey
+        guard let bytes = try readRecord() else { throw Failure.missingSigner }
+        let identity = try decode(bytes, server: server)
+        guard identity.signingPublicKey == expectedSigner,
+              expectedSigner != Data(base64Encoded: receipt.clientPublicKey)
+              else { throw Failure.conflictingSigner }
+        guard let stored = try? JSONDecoder().decode(Record.self, from: bytes),
+              let canonical = receipt.canonicalBytes() else { throw Failure.invalidReceipt }
+        let key = try Curve25519.Signing.PrivateKey(rawRepresentation: stored.seed)
+        let signature = try key.signature(for: VerifiedEnrollmentReceiptPolicy.signingMessage(receiptBytes: canonical))
+        guard try readRecord() == bytes else { throw Failure.conflictingSigner }
+        return try MacSignedEnrollmentReceipt.make(receipt: receipt, signature: signature, expectedSigner: expectedSigner)
     }
 }
