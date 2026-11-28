@@ -103,4 +103,25 @@ enum MacEnrollmentSignerPolicy {
         guard try readRecord() == bytes else { throw Failure.conflictingSigner }
         return try MacSignedEnrollmentReceipt.make(receipt: receipt, signature: signature, expectedSigner: expectedSigner)
     }
+
+    /// Both signatures use the same exact persisted signer and typed
+    /// eligible current state. No caller-selected bytes or general signing.
+    static func signFresh(_ eligible: MacFreshEnrollmentEligibility, expectedSigner: Data,
+                          readRecord: () throws -> Data?) throws -> MacFreshEnrollmentResponse {
+        let receipt = eligible.receipt
+        guard let bytes = try readRecord() else { throw Failure.missingSigner }
+        let identity = try decode(bytes, server: receipt.serverPublicKey)
+        guard identity.signingPublicKey == expectedSigner,
+              expectedSigner != Data(base64Encoded: receipt.clientPublicKey)
+              else { throw Failure.conflictingSigner }
+        guard let stored = try? JSONDecoder().decode(Record.self, from: bytes),
+              let canonical = receipt.canonicalBytes() else { throw Failure.invalidReceipt }
+        let key = try Curve25519.Signing.PrivateKey(rawRepresentation: stored.seed)
+        let grantSignature = try key.signature(for: EnrollmentFreshnessGrant.signingMessage(eligible.grantBytes))
+        let receiptSignature = try key.signature(for: VerifiedEnrollmentReceiptPolicy.signingMessage(receiptBytes: canonical))
+        guard try readRecord() == bytes else { throw Failure.conflictingSigner }
+        return MacFreshEnrollmentResponse(grantBytes: eligible.grantBytes, grantSignature: grantSignature,
+            receipt: try MacSignedEnrollmentReceipt.make(receipt: receipt, signature: receiptSignature,
+                expectedSigner: expectedSigner))
+    }
 }

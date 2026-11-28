@@ -444,6 +444,7 @@ jobs:
             Shared/CanonicalWireGuardPublicKeyPolicy.swift Shared/UniqueFlatJSONObjectPolicy.swift \
             Shared/IPhonePairingImportPolicy.swift Shared/MacPeerAddressAllocationPolicy.swift \
             Shared/MacPeerPublicInventory.swift Shared/VerifiedEnrollmentReceiptPolicy.swift \
+            Shared/EnrollmentReceiptFreshnessPolicy.swift macos/AgentMac/MacEnrollmentFreshnessIssuer.swift \
             macos/AgentMac/MacEnrollmentSignerPolicy.swift macos/AgentMac/MacEnrollmentReceiptIssuer.swift \
             Tests/build/mac_enrollment_signer_smoke.swift
           "$RUNNER_TEMP/mac-enrollment-signer-tests"
@@ -455,9 +456,22 @@ jobs:
             Shared/CanonicalWireGuardPublicKeyPolicy.swift Shared/UniqueFlatJSONObjectPolicy.swift \
             Shared/IPhonePairingImportPolicy.swift Shared/MacPeerAddressAllocationPolicy.swift \
             Shared/MacPeerPublicInventory.swift Shared/VerifiedEnrollmentReceiptPolicy.swift \
+            Shared/EnrollmentReceiptFreshnessPolicy.swift macos/AgentMac/MacEnrollmentFreshnessIssuer.swift \
             macos/AgentMac/MacEnrollmentSignerPolicy.swift macos/AgentMac/MacEnrollmentReceiptIssuer.swift \
             Tests/build/mac_enrollment_receipt_issuer_smoke.swift
           "$RUNNER_TEMP/mac-enrollment-receipt-issuer-tests"
+      - name: Execute challenge-bound Mac freshness grant issuance
+        shell: bash
+        run: |
+          set -euo pipefail
+          swiftc -swift-version 5 -o "$RUNNER_TEMP/mac-enrollment-freshness-tests" \
+            Shared/CanonicalWireGuardPublicKeyPolicy.swift Shared/UniqueFlatJSONObjectPolicy.swift \
+            Shared/IPhonePairingImportPolicy.swift Shared/MacPeerAddressAllocationPolicy.swift \
+            Shared/MacPeerPublicInventory.swift Shared/VerifiedEnrollmentReceiptPolicy.swift \
+            Shared/EnrollmentReceiptFreshnessPolicy.swift macos/AgentMac/MacEnrollmentFreshnessIssuer.swift \
+            macos/AgentMac/MacEnrollmentSignerPolicy.swift macos/AgentMac/MacEnrollmentReceiptIssuer.swift \
+            Tests/build/mac_enrollment_freshness_issuer_smoke.swift
+          "$RUNNER_TEMP/mac-enrollment-freshness-tests"
       - name: Generate clean macOS project
         shell: bash
         run: |

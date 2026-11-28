@@ -54,4 +54,11 @@ enum MacEnrollmentSignerStore {
         try MacEnrollmentSignerPolicy.sign(eligible, expectedSigner: expectedSigner,
             readRecord: { try read(eligible.receipt.serverPublicKey) })
     }
+
+    /// Only future trusted owner orchestration; not a remote endpoint.
+    static func signFresh(_ eligible: MacFreshEnrollmentEligibility, expectedSigner: Data)
+        throws -> MacFreshEnrollmentResponse {
+        try MacEnrollmentSignerPolicy.signFresh(eligible, expectedSigner: expectedSigner,
+            readRecord: { try read(eligible.receipt.serverPublicKey) })
+    }
 }
