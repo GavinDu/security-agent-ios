@@ -11,6 +11,34 @@ struct MacSignedEnrollmentReceipt: Equatable, Sendable {
         self.signature = signature
     }
 
+    private struct WireRecord: Codable {
+        let version: Int
+        let receiptBytes: Data
+        let signature: Data
+    }
+
+    static let maxWireBytes = 4096
+
+    func canonicalWireBytes() -> Data? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let bytes = try? encoder.encode(WireRecord(version: 1, receiptBytes: receiptBytes, signature: signature)),
+              (1...Self.maxWireBytes).contains(bytes.count) else { return nil }
+        return bytes
+    }
+
+    /// Parses only an untrusted public envelope and checks canonical bytes.
+    /// Trust and expected transaction must be independently supplied.
+    static func decodeUntrusted(_ bytes: Data, trust: VerifiedEnrollmentReceiptPolicy.TrustContext) -> Self? {
+        guard (1...maxWireBytes).contains(bytes.count),
+              let wire = try? JSONDecoder().decode(WireRecord.self, from: bytes),
+              wire.version == 1, wire.signature.count == 64,
+              (try? VerifiedEnrollmentReceiptPolicy.verify(receiptBytes: wire.receiptBytes,
+                  signature: wire.signature, trust: trust)) != nil else { return nil }
+        let value = Self(receiptBytes: wire.receiptBytes, signature: wire.signature)
+        return value.canonicalWireBytes() == bytes ? value : nil
+    }
+
     fileprivate static func expected(_ receipt: MacEnrollmentAddressReceipt) -> MacEnrollmentAddressReceipt.Expected {
         .init(requestID: receipt.requestID, transactionID: receipt.transactionID,
               serverPublicKey: receipt.serverPublicKey, clientPublicKey: receipt.clientPublicKey,

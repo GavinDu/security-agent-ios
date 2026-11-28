@@ -46,6 +46,19 @@ import CryptoKit
         })
         let signed = await issuer.issue(intent: intent, expectedSigner: signer)
         precondition(signed?.receiptBytes == receipt.canonicalBytes())
+        let wire = signed!.canonicalWireBytes()!
+        let trust = VerifiedEnrollmentReceiptPolicy.TrustContext(signingPublicKey: signer,
+            expected: .init(requestID: request, transactionID: receipt.transactionID,
+                serverPublicKey: server, clientPublicKey: client, rosterEpoch: prior.epoch,
+                revision: prior.revision + 1, slot: receipt.slot))
+        precondition(MacSignedEnrollmentReceipt.decodeUntrusted(wire, trust: trust) == signed)
+        precondition(MacSignedEnrollmentReceipt.decodeUntrusted(Data(repeating: 0, count: 4097), trust: trust) == nil)
+        var extra = try JSONSerialization.jsonObject(with: wire) as! [String: Any]
+        extra["signingPublicKey"] = signer.base64EncodedString()
+        let injected = try JSONSerialization.data(withJSONObject: extra, options: [.sortedKeys])
+        precondition(MacSignedEnrollmentReceipt.decodeUntrusted(injected, trust: trust) == nil)
+        precondition(MacSignedEnrollmentReceipt.decodeUntrusted(wire, trust: .init(
+            signingPublicKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation, expected: trust.expected)) == nil)
         let counts = await owner.counts()
         precondition(counts == [1, 2, 1])
         let refused = await issuer.issue(intent: intent, expectedSigner: Data(repeating: 1, count: 32))
