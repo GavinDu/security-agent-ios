@@ -75,6 +75,7 @@ CANDIDATES = (
     ("feature/macos-pairing-camera", 220),
     ("feature/peer-roster-transaction", 223),
     ("feature/peer-roster-journal", 224),
+    ("feature/enrollment-receipt-freshness", 250),
 )
 
 
