@@ -1,0 +1,121 @@
+import CryptoKit
+import Foundation
+import XCTest
+@testable import AgentApp
+
+final class EnrollmentReceiptFreshnessTests: XCTestCase {
+    private let server = Data(repeating: 42, count: 32).base64EncodedString()
+    private let client = Data(repeating: 7, count: 32).base64EncodedString()
+    private let signer = Curve25519.Signing.PrivateKey()
+    private var pin: Data { signer.publicKey.rawRepresentation }
+
+    private struct Response {
+        let grant: Data
+        let grantSignature: Data
+        let receipt: Data
+        let receiptSignature: Data
+    }
+
+    private func response(_ challenge: EnrollmentReceiptFreshnessSession.Challenge,
+                          nonce: Data? = nil, receiptSlot: UInt8 = 2) throws -> Response {
+        let tx = UUID(), epoch = UUID()
+        let grant = EnrollmentFreshnessGrant(version: 1, nonce: nonce ?? challenge.nonce,
+            requestID: challenge.requestID, transactionID: tx, serverPublicKey: challenge.serverPublicKey,
+            clientPublicKey: challenge.clientPublicKey, rosterEpoch: epoch, revision: 1, slot: 2)
+        let bytes = try XCTUnwrap(grant.canonicalBytes())
+        let receipt = try JSONSerialization.data(withJSONObject: [
+            "version": 1, "kind": "enrollment-committed", "requestID": challenge.requestID.uuidString,
+            "transactionID": tx.uuidString, "serverPublicKey": challenge.serverPublicKey,
+            "clientPublicKey": challenge.clientPublicKey, "rosterEpoch": epoch.uuidString,
+            "revision": 1, "slot": Int(receiptSlot)
+        ], options: [.sortedKeys])
+        return Response(grant: bytes, grantSignature: try signer.signature(for: EnrollmentFreshnessGrant.signingMessage(bytes)),
+            receipt: receipt, receiptSignature: try signer.signature(for: VerifiedEnrollmentReceiptPolicy.signingMessage(receiptBytes: receipt)))
+    }
+
+    private func session(request: UUID = UUID(),
+        now: @escaping () -> ContinuousClock.Instant = { ContinuousClock().now }) throws -> EnrollmentReceiptFreshnessSession {
+        try .init(requestID: request, serverPublicKey: server, clientPublicKey: client,
+                  independentlyPinnedSigner: pin, now: now)
+    }
+
+    private func verify(_ session: EnrollmentReceiptFreshnessSession, _ response: Response,
+                        readPin: (() throws -> Data)? = nil) async throws -> VerifiedEnrollmentReceiptPolicy.Verified {
+        try await session.verify(grantBytes: response.grant, grantSignature: response.grantSignature,
+            receiptBytes: response.receipt, receiptSignature: response.receiptSignature,
+            readPersistedPin: readPin ?? { self.pin })
+    }
+
+    func testValidGrantIsOneShotAndNewSessionRejectsOldNonce() async throws {
+        let request = UUID()
+        let first = try session(request: request)
+        let challenge = await first.challenge
+        let signed = try response(challenge)
+        let verified = try await verify(first, signed)
+        XCTAssertEqual(verified.requestID, request)
+        do { _ = try await verify(first, signed); XCTFail("replayed session") }
+        catch { XCTAssertEqual(error as? EnrollmentReceiptFreshnessSession.Failure, .spent) }
+        let second = try session(request: request)
+        do { _ = try await verify(second, signed); XCTFail("old nonce") }
+        catch { XCTAssertEqual(error as? EnrollmentReceiptFreshnessSession.Failure, .wrongGrant) }
+    }
+
+    func testInvalidGrantConsumesAttemptAndMismatchedReceiptRefused() async throws {
+        let first = try session()
+        let challenge = await first.challenge
+        let good = try response(challenge)
+        let invalid = Response(grant: good.grant, grantSignature: good.receiptSignature,
+                               receipt: good.receipt, receiptSignature: good.receiptSignature)
+        do { _ = try await verify(first, invalid); XCTFail("cross-domain signature") }
+        catch { XCTAssertEqual(error as? EnrollmentReceiptFreshnessSession.Failure, .invalidSignature) }
+        do { _ = try await verify(first, good); XCTFail("invalid attempt retried") }
+        catch { XCTAssertEqual(error as? EnrollmentReceiptFreshnessSession.Failure, .spent) }
+        let second = try session()
+        let wrongReceipt = try response(await second.challenge, receiptSlot: 3)
+        do { _ = try await verify(second, wrongReceipt); XCTFail("different signed slot") }
+        catch { XCTAssertEqual(error as? VerifiedEnrollmentReceiptPolicy.ClaimError, .wrongContext) }
+    }
+
+    func testExpiryAndChangedPinRejectEvenValidSignatures() async throws {
+        var clock = ContinuousClock().now
+        let first = try session(now: { clock })
+        let signed = try response(await first.challenge)
+        clock = clock.advanced(by: .seconds(30))
+        do { _ = try await verify(first, signed); XCTFail("expired") }
+        catch { XCTAssertEqual(error as? EnrollmentReceiptFreshnessSession.Failure, .expired) }
+        let second = try session()
+        let other = try response(await second.challenge)
+        var reads = 0
+        do {
+            _ = try await verify(second, other, readPin: {
+                reads += 1
+                return reads == 1 ? self.pin : Data(repeating: 1, count: 32)
+            })
+            XCTFail("pin changed")
+        } catch { XCTAssertEqual(error as? EnrollmentReceiptFreshnessSession.Failure, .pinChanged) }
+        let third = try session(now: { clock })
+        let last = try response(await third.challenge)
+        do {
+            _ = try await verify(third, last, readPin: {
+                clock = clock.advanced(by: .seconds(20))
+                return self.pin
+            })
+            XCTFail("expired during verification")
+        } catch { XCTAssertEqual(error as? EnrollmentReceiptFreshnessSession.Failure, .expired) }
+    }
+
+    func testMalformedGrantAndOversizeFailBeforePinRead() async throws {
+        for oversized in [false, true] {
+            let first = try session()
+            let signed = try response(await first.challenge)
+            let bytes = oversized ? Data(repeating: 0, count: 2049) : Data(" ".utf8) + signed.grant
+            do {
+                _ = try await verify(first, Response(grant: bytes, grantSignature: signed.grantSignature,
+                    receipt: signed.receipt, receiptSignature: signed.receiptSignature), readPin: {
+                        XCTFail("invalid grant reached pin lookup"); return self.pin
+                    })
+                XCTFail("invalid grant")
+            } catch { XCTAssertEqual(error as? EnrollmentReceiptFreshnessSession.Failure, .wrongGrant) }
+        }
+    }
+}

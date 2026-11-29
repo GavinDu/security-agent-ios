@@ -18,6 +18,7 @@ REPOSITORY = "GavinDu/security-agent-ios"
 # Add further branches only in a reviewed PR with exact merge/tree evidence.
 CANDIDATES = (
     ("feature/shared-enrollment-receipt-envelope", 249),
+    ("feature/mac-enrollment-freshness-issuer", 251),
     ("feature/lease-bound-enrollment-receipt", 248),
     ("feature/enrollment-signing-pin", 247),  # fast-forward reuse after #245 merged
     ("feature/verified-enrollment-receipt-claim", 244),
@@ -76,6 +77,7 @@ CANDIDATES = (
     ("feature/macos-pairing-camera", 220),
     ("feature/peer-roster-transaction", 223),
     ("feature/peer-roster-journal", 224),
+    ("feature/enrollment-receipt-freshness", 250),
 )
 
 

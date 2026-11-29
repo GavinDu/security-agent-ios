@@ -271,3 +271,7 @@ Reacquire the exact original enrollment intent under a trusted exclusive owner l
 ### Shared signed receipt decoding (#20)
 
 Mac and iOS compile the same versioned canonical envelope. The bounded client decoder returns only the opaque verified receipt after exact independent transaction context and persisted signer pin verification; it does not claim or activate a profile. Unknown/duplicate fields, noncanonical bytes, invalid version/signature, oversized data and supplied trust pin are rejected. No live transport, authenticated expected-context source, signed hardware Keychain acceptance or native activation is implemented. The Mac self-check helper derives context only for local signature verification, never for client trust.
+
+### Challenge-bound freshness issuance (#20)
+
+A separate owner contract must authenticate and bind the client nonce to the original enrollment intent before acquiring an exclusive replay lease. The read-only issuer derives the grant exclusively from the current eligible durable receipt and authorized challenge, signs the grant and receipt in distinct domains from one persisted expected signer, validates both signatures, rereads inventory/journal and expected signer before release. No arbitrary signing, mutation dispatch, live owner, network framing or native activation. The real Rust BoringTun owner must enforce nonce/intent authorization, exclusive lease and signer lifecycle fencing; injected Swift contracts cannot prove these properties. Client local monotonic deadline limits replay; no post-release freshness guarantee.
