@@ -156,16 +156,27 @@ struct AsyncUnderlayDNSSmoke {
         precondition(expiredDelivered.wait(timeout: .now() + 2) == .success)
         precondition(expiredDelivered.wait(timeout: .now() + .milliseconds(150)) == .timedOut)
 
-        // An immediate timeout callback must also respect cancellation.
+        // Cancellation suppresses an immediate timeout queued before
+        // cancellation, not a callback that already won the delivery race.
+        // Explicitly block the destination queue before issuing the request.
+        let timeoutQueue = DispatchQueue(label: "underlay-dns-cancel-immediate-timeout")
+        let timeoutQueueEntered = DispatchSemaphore(value: 0)
+        let releaseTimeoutQueue = DispatchSemaphore(value: 0)
+        timeoutQueue.async {
+            timeoutQueueEntered.signal()
+            releaseTimeoutQueue.wait()
+        }
+        precondition(timeoutQueueEntered.wait(timeout: .now() + 2) == .success)
         let canceledTimeout = DispatchSemaphore(value: 0)
         let invalidDeadline = AsyncUnderlayDNSResolver(
             lookup: { _ in preconditionFailure("Zero deadline started DNS worker") }
         ).resolve(
-            host: "no-time.test", timeout: 0, callbackQueue: callbackQueue
+            host: "no-time.test", timeout: 0, callbackQueue: timeoutQueue
         ) { _ in canceledTimeout.signal() }
         invalidDeadline.cancel()
+        releaseTimeoutQueue.signal()
         let callbacksDrained = DispatchSemaphore(value: 0)
-        callbackQueue.async { callbacksDrained.signal() }
+        timeoutQueue.async { callbacksDrained.signal() }
         precondition(callbacksDrained.wait(timeout: .now() + 2) == .success)
         precondition(canceledTimeout.wait(timeout: .now()) == .timedOut)
 
