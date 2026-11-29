@@ -120,6 +120,7 @@ final class IdentityRotationStagePolicyTests: XCTestCase {
         let original = stored
         func recover(_ request: IdentityRotationStagePolicy.Binding) throws -> IdentityRotationStagePolicy.Receipt {
             try IdentityRotationStagePolicy.recover(binding: request,
+                expectedCandidatePublicKey: initial.candidatePublicKey,
                 readActivePublicKey: { active }, readStage: { stored }, derivePublicKey: derive)
         }
         XCTAssertEqual(try recover(binding), initial)
@@ -134,6 +135,7 @@ final class IdentityRotationStagePolicyTests: XCTestCase {
         XCTAssertEqual(stored, original)
         var checks = 0
         XCTAssertThrowsError(try IdentityRotationStagePolicy.recover(binding: binding,
+            expectedCandidatePublicKey: initial.candidatePublicKey,
             readActivePublicKey: { checks += 1; return checks == 1 ? active : self.key(9) },
             readStage: { stored }, derivePublicKey: derive)) {
             XCTAssertEqual($0 as? IdentityRotationStagePolicy.StageError, .activeChanged)
@@ -148,6 +150,86 @@ final class IdentityRotationStagePolicyTests: XCTestCase {
         }
     }
 
+    func testRecoveryRejectsCanonicalCandidateReplacementAndDrift() throws {
+        let active = try derive(Data(repeating: 3, count: 32))
+        let binding = IdentityRotationStagePolicy.Binding(transactionID: UUID(),
+            serverPublicKey: key(42), activePublicKey: active)
+        var first: Data?
+        var other: Data?
+        let receipt = try IdentityRotationStagePolicy.stage(binding: binding,
+            readActivePublicKey: { active }, readStage: { first },
+            generateCandidate: { Data(repeating: 7, count: 32) }, derivePublicKey: derive,
+            insertIfAbsent: { first = $0; return .inserted })
+        let replacement = try IdentityRotationStagePolicy.stage(binding: binding,
+            readActivePublicKey: { active }, readStage: { other },
+            generateCandidate: { Data(repeating: 11, count: 32) }, derivePublicKey: derive,
+            insertIfAbsent: { other = $0; return .inserted })
+        XCTAssertNotEqual(receipt.candidatePublicKey, replacement.candidatePublicKey)
+        func recover(_ read: () throws -> Data?) throws -> IdentityRotationStagePolicy.Receipt {
+            try IdentityRotationStagePolicy.recover(binding: binding,
+                expectedCandidatePublicKey: receipt.candidatePublicKey,
+                readActivePublicKey: { active }, readStage: read, derivePublicKey: derive)
+        }
+        XCTAssertThrowsError(try recover { other }) {
+            XCTAssertEqual($0 as? IdentityRotationStagePolicy.StageError, .candidateChanged)
+        }
+        var reads = 0
+        XCTAssertThrowsError(try recover {
+            reads += 1
+            return reads == 1 ? first : other
+        }) { XCTAssertEqual($0 as? IdentityRotationStagePolicy.StageError, .candidateChanged) }
+        reads = 0
+        XCTAssertThrowsError(try recover {
+            reads += 1
+            return reads == 1 ? first : nil
+        }) { XCTAssertEqual($0 as? IdentityRotationStagePolicy.StageError, .missingWinner) }
+
+        // X25519 clamps low bits: valid alternative private bytes may
+        // derive the same public key, but a changed canonical record is
+        // still not the stable record originally observed.
+        var clamped = Data(repeating: 7, count: 32)
+        clamped[0] = 6
+        XCTAssertEqual(try derive(clamped), receipt.candidatePublicKey)
+        var alias: Data?
+        _ = try IdentityRotationStagePolicy.stage(binding: binding,
+            readActivePublicKey: { active }, readStage: { alias },
+            generateCandidate: { clamped }, derivePublicKey: derive,
+            insertIfAbsent: { alias = $0; return .inserted })
+        XCTAssertNotEqual(first, alias)
+        reads = 0
+        XCTAssertThrowsError(try recover {
+            reads += 1
+            return reads == 1 ? first : alias
+        }) { XCTAssertEqual($0 as? IdentityRotationStagePolicy.StageError, .candidateChanged) }
+        for bad in [active, binding.serverPublicKey, "invalid"] {
+            XCTAssertThrowsError(try IdentityRotationStagePolicy.recover(binding: binding,
+                expectedCandidatePublicKey: bad,
+                readActivePublicKey: { XCTFail("read active"); return active },
+                readStage: { XCTFail("read stage"); return first }, derivePublicKey: derive)) {
+                    XCTAssertEqual($0 as? IdentityRotationStagePolicy.StageError, .invalidBinding)
+            }
+        }
+    }
+
+    func testStageRetryRejectsVanishingWinnerWithoutGenerating() throws {
+        let active = try derive(Data(repeating: 3, count: 32))
+        let binding = IdentityRotationStagePolicy.Binding(transactionID: UUID(),
+            serverPublicKey: key(42), activePublicKey: active)
+        var stored: Data?
+        _ = try IdentityRotationStagePolicy.stage(binding: binding,
+            readActivePublicKey: { active }, readStage: { stored },
+            generateCandidate: { Data(repeating: 7, count: 32) }, derivePublicKey: derive,
+            insertIfAbsent: { stored = $0; return .inserted })
+        var reads = 0
+        XCTAssertThrowsError(try IdentityRotationStagePolicy.stage(binding: binding,
+            readActivePublicKey: { active }, readStage: {
+                reads += 1; return reads == 1 ? stored : nil
+            }, generateCandidate: { XCTFail("generated"); return Data() },
+            derivePublicKey: derive, insertIfAbsent: { _ in XCTFail("inserted"); return .inserted })) {
+                XCTAssertEqual($0 as? IdentityRotationStagePolicy.StageError, .missingWinner)
+            }
+    }
+
     func testReservedTransactionRejectedBeforeAnyStoreAccess() throws {
         let binding = IdentityRotationStagePolicy.Binding(
             transactionID: UUID(uuidString: "00000000-0000-0000-0000-000000000000")!,
@@ -160,6 +242,7 @@ final class IdentityRotationStagePolicyTests: XCTestCase {
                 XCTAssertEqual($0 as? IdentityRotationStagePolicy.StageError, .invalidBinding)
             }
         XCTAssertThrowsError(try IdentityRotationStagePolicy.recover(binding: binding,
+            expectedCandidatePublicKey: key(9),
             readActivePublicKey: { XCTFail("read active"); return "" },
             readStage: { XCTFail("read stage"); return nil }, derivePublicKey: derive)) {
                 XCTAssertEqual($0 as? IdentityRotationStagePolicy.StageError, .invalidBinding)
