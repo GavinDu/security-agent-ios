@@ -331,6 +331,41 @@ mod freshness_auth_tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn authorized_freshness_transaction_holds_original_connection_until_finish() {
+        use std::io::Read;
+        use crate::{Peer, PublicRoster};
+        use crate::gate::{OwnerGate, FreshnessReadback, FreshnessAbortDisposition};
+        for deliver in [true, false] {
+            let (reader, mut client) = UnixStream::pair().unwrap();
+            let peer = peer_identity(&reader).unwrap();
+            let frame = freshness::frame();
+            let expected = FreshnessRequest::decode(&frame).unwrap();
+            let grant = LocalFreshnessGrant::from_trusted_approval(peer, expected,
+                Duration::from_secs(5)).unwrap();
+            client.write_all(&frame).unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let authorized = authorize_freshness(reader, grant, Duration::from_secs(2)).unwrap();
+            let prior = PublicRoster::new([42; 32], [2; 16], [3; 16], 7,
+                vec![Peer::new([8; 32], 2).unwrap()]).unwrap();
+            let current = PublicRoster::new([42; 32], [2; 16], [3; 16], 8,
+                vec![Peer::new([8; 32], 2).unwrap(), Peer::new([9; 32], 3).unwrap()]).unwrap();
+            let evidence = FreshnessReadback { prior, current, request_id: [1; 16],
+                transaction: [4; 16], slot: 3, pending: false };
+            let mut gate = OwnerGate::new([2; 16]).unwrap();
+            let transaction = gate.begin_freshness_transaction(authorized, evidence.clone()).unwrap();
+            assert!(transaction.request() == &expected);
+            if deliver { transaction.finish(evidence, b"ok").unwrap(); }
+            else { assert_eq!(transaction.abort(Some(evidence)), Ok(FreshnessAbortDisposition::Contained)); }
+            let mut received = Vec::new();
+            client.read_to_end(&mut received).unwrap();
+            if deliver { assert_eq!(received, [0, 0, 0, 2, b'o', b'k']); }
+            else { assert!(received.is_empty()); }
+        }
+    }
+
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn unsupported_platform_refuses_freshness() {
