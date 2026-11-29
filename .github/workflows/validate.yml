@@ -486,6 +486,14 @@ jobs:
             Tests/build/owner_freshness_ffi.swift Tests/build/mac_enrollment_freshness_issuer_smoke.swift \
             "$RUNNER_TEMP/peer-owner-ffi/debug/libsecurity_agent_peer_owner_policy.a"
           "$RUNNER_TEMP/owner-freshness-ffi-tests"
+      - name: Execute confidential PSK envelope and staging smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          swiftc -swift-version 5 -o "$RUNNER_TEMP/peer-psk-envelope-tests" \
+            Shared/CanonicalWireGuardPublicKeyPolicy.swift Shared/PeerPSKBindingPolicy.swift \
+            Shared/PeerPSKConfidentialEnvelope.swift Tests/build/peer_psk_confidential_envelope_smoke.swift
+          "$RUNNER_TEMP/peer-psk-envelope-tests"
       - name: Generate clean macOS project
         shell: bash
         run: |

@@ -50,3 +50,18 @@ class PeerPSKBindingBoundaryTests(unittest.TestCase):
             self.assertNotIn(token, recovery)
         for path in (ROOT / "ios").rglob("*.swift"):
             self.assertNotIn("recoverInitialPreSharedKey(", path.read_text())
+
+    def test_confidential_envelope_is_native_only_and_not_live(self):
+        source = (ROOT / "Shared/PeerPSKConfidentialEnvelope.swift").read_text()
+        for expected in ("import CryptoKit", "HKDF<SHA256>.deriveKey", "ChaChaPoly.seal",
+                         "ChaChaPoly.open", "try consume(.recipient)", "wire.count == Self.wireBytes",
+                         "authenticatedExporter", "try stage(context.serverPublicKey"):
+            self.assertIn(expected, source)
+        self.assertNotIn("UserDefaults", source)
+        self.assertNotIn("SecItem", source)
+        for directory in ("ios", "macos"):
+            for path in (ROOT / directory).rglob("*.swift"):
+                self.assertNotIn("PeerPSKConfidentialEnvelope(", path.read_text())
+        self.assertIn("peer_psk_confidential_envelope_smoke.swift",
+                      (ROOT / ".github/workflows/validate.yml").read_text())
+        self.assertTrue((ROOT / "Tests/iOS/PeerPSKConfidentialEnvelopeTests.swift").exists())
