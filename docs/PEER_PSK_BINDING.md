@@ -67,3 +67,21 @@ local prerequisites twice, returns only the public receipt, and never writes,
 activates, or deletes a stage. Missing, changed or conflicting stages fail
 closed. Recovery of later commit phases, secure transcript persistence,
 bilateral commit, and the authenticated channel remain outstanding under #21.
+
+## Confidential initial provisioning envelope (independent protocol slice)
+
+CryptoKit HKDF-SHA256 and ChaChaPoly protect one 32-byte nonzero PSK in a
+fixed 60-byte encrypted envelope. The domain-separated associated data
+binds the exact transaction UUID, server/client public keys and fresh 32-byte
+challenge. The trusted owner must supply a fresh independently authenticated
+256-bit channel exporter bound to both endpoints and this attempt; a public
+QR, WireGuard identity key, PSK or unauthenticated DH is not an exporter.
+Each role is one-shot, including malformed, expired or failed storage attempts.
+The recipient passes plaintext only to the synchronous trusted stage closure
+and checks the exact public receipt; no network plaintext, logging, profile
+activation, commit or secret deletion is added. A successful local stage is
+not remote proof. Deadline/cancellation after staging is ambiguous and must
+be recovered by the real owner. In-memory state is not durable anti-replay;
+actual authenticated channel establishment, unique attempt issuance and
+bilateral durable commit/fencing remain #21. Do not wire into production
+until those guarantees exist. Signed acceptance remains #263.
