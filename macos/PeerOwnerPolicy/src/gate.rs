@@ -97,7 +97,7 @@ pub struct FreshnessReadback {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FreshnessLease {
+struct FreshnessLease {
     generation: Id,
     serial: u64,
 }
@@ -106,7 +106,7 @@ pub struct FreshnessLease {
 /// Dropping it without finishing leaves the gate occupied: the trusted
 /// adapter must quarantine on an ambiguous final observation.
 #[cfg(unix)]
-pub struct FreshnessReply {
+struct FreshnessReply {
     lease: FreshnessLease,
     stream: std::os::unix::net::UnixStream,
     expires: std::time::Instant,
@@ -124,6 +124,67 @@ pub enum FreshnessReplyError {
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FreshnessAbortDisposition { Contained, Quarantined }
+
+/// Owns the original authorized reply and the exclusive gate borrow until
+/// one terminal action returns. Dropping (including unwinding) quarantines
+/// before another operation may start. No raw socket or lease is exposed.
+/// This is in-process containment, NOT a cross-process fence or a proof
+/// of signer/journal provenance. The trusted adapter owes both.
+#[cfg(unix)]
+#[must_use = "finish or abort the freshness transaction; dropping quarantines"]
+pub struct FreshnessTransaction<'a> {
+    gate: &'a mut OwnerGate,
+    request: crate::freshness::FreshnessRequest,
+    reply: Option<FreshnessReply>,
+    terminal: bool,
+}
+
+#[cfg(unix)]
+impl FreshnessTransaction<'_> {
+    pub fn request(&self) -> &crate::freshness::FreshnessRequest { &self.request }
+
+    /// Consumes the only reply. A write error is ambiguous; quarantine
+    /// instead of permitting a second attempt or another lease.
+    pub fn finish(mut self, evidence: FreshnessReadback, signed_public_response: &[u8])
+        -> Result<(), FreshnessReplyError>
+    {
+        let Some(reply) = self.reply.take() else {
+            return Err(FreshnessReplyError::Gate(GateError::WrongLease));
+        };
+        let result = self.gate.finish_freshness_and_reply(reply, evidence, signed_public_response);
+        if !matches!(result, Ok(()) | Err(FreshnessReplyError::Gate(GateError::Expired))) {
+            self.gate.state = State::Quarantined;
+        }
+        self.terminal = true;
+        result
+    }
+
+    pub fn abort(mut self, evidence: Option<FreshnessReadback>)
+        -> Result<FreshnessAbortDisposition, GateError>
+    {
+        let Some(reply) = self.reply.take() else { return Err(GateError::WrongLease); };
+        let result = self.gate.abort_freshness_and_close(reply, evidence);
+        if result.is_err() { self.gate.state = State::Quarantined; }
+        self.terminal = true;
+        result
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FreshnessTransaction<'_> {
+    fn drop(&mut self) {
+        if !self.terminal {
+            // Close the connection without writing before releasing the
+            // exclusive borrow, even if unwinding happened during finish.
+            if let Some(reply) = self.reply.take() {
+                let lease = reply.lease;
+                drop(reply);
+                if self.gate.quarantine_freshness(lease).is_ok() { return; }
+            }
+            self.gate.state = State::Quarantined;
+        }
+    }
+}
 
 struct FreshnessActive {
     lease: FreshnessLease,
@@ -199,13 +260,23 @@ impl OwnerGate {
     /// mutation plan or dispatch handle. The adapter must hold the actual
     /// process fence and supply genuine latest-receipt journal readbacks.
     #[cfg(unix)]
-    pub fn acquire_freshness(&mut self, authorized: crate::local_auth::AuthorizedFreshness,
+    fn acquire_freshness(&mut self, authorized: crate::local_auth::AuthorizedFreshness,
         evidence: FreshnessReadback)
         -> Result<(FreshnessLease, crate::freshness::FreshnessRequest, FreshnessReply), GateError>
     {
         let (request, stream, expires) = authorized.into_parts().ok_or(GateError::InvalidPlan)?;
         let lease = self.acquire_freshness_inner(request, evidence, expires)?;
         Ok((lease, request, FreshnessReply { lease, stream, expires }))
+    }
+
+    /// The sole public freshness acquisition path owns the gate until
+    /// terminal settlement. It cannot return a detached reply or lease.
+    #[cfg(unix)]
+    pub fn begin_freshness_transaction(&mut self, authorized: crate::local_auth::AuthorizedFreshness,
+        evidence: FreshnessReadback) -> Result<FreshnessTransaction<'_>, GateError>
+    {
+        let (_, request, reply) = self.acquire_freshness(authorized, evidence)?;
+        Ok(FreshnessTransaction { gate: self, request, reply: Some(reply), terminal: false })
     }
 
     fn acquire_freshness_inner(&mut self, request: crate::freshness::FreshnessRequest,
@@ -242,7 +313,7 @@ impl OwnerGate {
     /// Final exact readback before release; drift quarantines. Expiry with
     /// unchanged evidence releases containment but must discard the reply.
     /// This method alone does not deliver a response or prove a signature.
-    pub fn finish_freshness(&mut self, lease: FreshnessLease, evidence: FreshnessReadback)
+    fn finish_freshness(&mut self, lease: FreshnessLease, evidence: FreshnessReadback)
         -> Result<(), GateError>
     {
         let active = match &self.state {
@@ -266,7 +337,7 @@ impl OwnerGate {
     /// exclusion and pass only the verified public signed response bytes.
     /// Partial I/O is not success; receiver must require exact length + EOF.
     #[cfg(unix)]
-    pub fn finish_freshness_and_reply(&mut self, reply: FreshnessReply,
+    fn finish_freshness_and_reply(&mut self, reply: FreshnessReply,
         evidence: FreshnessReadback, signed_public_response: &[u8])
         -> Result<(), FreshnessReplyError>
     {
@@ -280,7 +351,7 @@ impl OwnerGate {
     /// A missing or changed readback quarantines both operation types.
     /// The adapter must retain the real process fence until this returns.
     #[cfg(unix)]
-    pub fn abort_freshness_and_close(&mut self, reply: FreshnessReply,
+    fn abort_freshness_and_close(&mut self, reply: FreshnessReply,
         evidence: Option<FreshnessReadback>)
         -> Result<FreshnessAbortDisposition, GateError>
     {
@@ -305,7 +376,7 @@ impl OwnerGate {
     }
 
     /// Uncertain final readback cannot release the read-only lease.
-    pub fn quarantine_freshness(&mut self, lease: FreshnessLease) -> Result<(), GateError> {
+    fn quarantine_freshness(&mut self, lease: FreshnessLease) -> Result<(), GateError> {
         match &self.state {
             State::Freshness(active) if active.lease == lease => {},
             State::Quarantined => return Err(GateError::Quarantined),
@@ -771,4 +842,66 @@ mod freshness_tests {
             }
         }
     }
+
+    #[cfg(unix)]
+    fn transaction_fixture<'a>(gate: &'a mut OwnerGate, request: freshness::FreshnessRequest,
+        evidence: FreshnessReadback) -> (FreshnessTransaction<'a>, std::os::unix::net::UnixStream)
+    {
+        let expires = expiry();
+        let lease = gate.acquire_freshness_inner(request, evidence, expires).unwrap();
+        let (socket, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        (FreshnessTransaction { gate, request, reply: Some(FreshnessReply {
+            lease, stream: socket, expires }), terminal: false }, client)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abandoned_transaction_closes_without_bytes_and_quarantines() {
+        use std::io::Read;
+        let (request, evidence) = fixture();
+        for unwind in [false, true] {
+            let mut gate = OwnerGate::new([2; 16]).unwrap();
+            let (transaction, mut client) = transaction_fixture(&mut gate, request, evidence.clone());
+            assert_eq!(transaction.request().nonce(), request.nonce());
+            if unwind {
+                assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let _transaction = transaction;
+                    panic!("synthetic adapter failure");
+                })).is_err());
+            } else { drop(transaction); }
+            let mut bytes = Vec::new();
+            client.read_to_end(&mut bytes).unwrap();
+            assert!(bytes.is_empty());
+            assert!(matches!(gate.acquire_freshness_inner(request, evidence.clone(), expiry()), Err(GateError::Quarantined)));
+            assert!(matches!(gate.acquire(*request.original(), evidence.prior.clone()), Err(GateError::Quarantined)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transaction_terminal_results_preserve_containment() {
+        use std::io::Read;
+        let (request, evidence) = fixture();
+        for mode in 0..4 {
+            let mut gate = OwnerGate::new([2; 16]).unwrap();
+            let (transaction, mut client) = transaction_fixture(&mut gate, request, evidence.clone());
+            match mode {
+                0 => assert_eq!(transaction.finish(evidence.clone(), b"ok"), Ok(())),
+                1 => assert_eq!(transaction.abort(Some(evidence.clone())), Ok(FreshnessAbortDisposition::Contained)),
+                2 => assert_eq!(transaction.abort(None), Ok(FreshnessAbortDisposition::Quarantined)),
+                _ => assert_eq!(transaction.finish(evidence.clone(), b""),
+                    Err(FreshnessReplyError::Transport(crate::stream::WriteError::InvalidLength))),
+            }
+            let mut bytes = Vec::new();
+            client.read_to_end(&mut bytes).unwrap();
+            if mode == 0 { assert_eq!(bytes, [0, 0, 0, 2, b'o', b'k']); }
+            else { assert!(bytes.is_empty()); }
+            let next = gate.acquire_freshness_inner(request, evidence.clone(), expiry());
+            if mode < 2 { gate.finish_freshness(next.unwrap(), evidence.clone()).unwrap(); }
+            else { assert!(matches!(next, Err(GateError::Quarantined))); }
+        }
+    }
+
 }

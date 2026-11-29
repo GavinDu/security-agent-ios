@@ -82,6 +82,7 @@ CANDIDATES = (
     ("feature/peer-roster-transaction", 223),
     ("feature/peer-roster-journal", 224),
     ("feature/enrollment-receipt-freshness", 250),
+    ("feature/freshness-owner-transaction-guard", 260),
 )
 
 
