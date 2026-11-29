@@ -48,6 +48,28 @@ enum MacEnrollmentSignerStore {
             readVerifiedServer: readVerifiedServer, readRecord: { try read(server) })
     }
 
+    /// Construct the concrete journal/CryptoKit backend for the future Rust
+    /// owner worker. The independent verified-server callback must interrogate
+    /// the actual fenced daemon, not echo caller-supplied server bytes.
+    /// No signer commissioning or private material is exposed.
+    static func freshnessAdapter(journal: MacPeerRosterJournal, lease: MacPeerMutationLease,
+                                 challenge: EnrollmentReceiptFreshnessSession.Challenge,
+                                 expectedSigner: Data, authorizedFrame: Data,
+                                 deadline: ContinuousClock.Instant,
+                                 capture: @escaping () throws -> MacPeerMutationObservation,
+                                 readVerifiedServer: @escaping () throws -> String)
+        -> MacFreshnessJournalSignerAdapter {
+        MacFreshnessJournalSignerAdapter(journal: journal, lease: lease, challenge: challenge,
+            expectedSigner: expectedSigner, authorizedFrame: authorizedFrame,
+            deadline: deadline, capture: capture,
+            readSigner: {
+                try existing(server: journal.serverPublicKey, expectedSigner: expectedSigner,
+                    readVerifiedServer: readVerifiedServer).signingPublicKey
+            }, sign: { eligible, pin in
+                try signFresh(eligible, expectedSigner: pin)
+            })
+    }
+
     /// Future trusted owner only; no dashboard or arbitrary sign caller.
     static func sign(_ eligible: MacEnrollmentReceiptEligibility, expectedSigner: Data)
         throws -> MacSignedEnrollmentReceipt {
