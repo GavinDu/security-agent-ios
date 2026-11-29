@@ -75,4 +75,20 @@ mod tests {
         invalid[128] = 2;
         assert!(FreshnessRequest::decode(&invalid).is_err());
     }
+
+    #[test]
+    fn swift_freshness_golden_vector_decodes_exactly() {
+        let hex = include_str!("../../../Tests/build/peer_owner_freshness_vector.hex").trim();
+        assert_eq!(hex.len(), FRESHNESS_FRAME_LEN * 2);
+        let bytes: Vec<u8> = (0..hex.len()).step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i+2], 16).unwrap()).collect();
+        let request = FreshnessRequest::decode(&bytes).unwrap();
+        assert_eq!(request.original().request_id(), std::array::from_fn(|i| i as u8 + 1));
+        assert_eq!(request.original().generation(), std::array::from_fn(|i| i as u8 + 17));
+        assert_eq!(request.original().epoch(), std::array::from_fn(|i| i as u8 + 33));
+        assert_eq!(request.original().revision(), 0x8123456789abcdef);
+        assert_eq!(request.original().server(), std::array::from_fn(|i| i as u8 + 49));
+        assert_eq!(request.original().client(), std::array::from_fn(|i| i as u8 + 81));
+        assert_eq!(request.nonce(), std::array::from_fn(|i| i as u8 + 113));
+    }
 }

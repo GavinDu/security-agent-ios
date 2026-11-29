@@ -102,6 +102,23 @@ pub struct FreshnessLease {
     serial: u64,
 }
 
+/// Connection-bound reply handle; cannot expose the raw socket or be cloned.
+/// Dropping it without finishing leaves the gate occupied: the trusted
+/// adapter must quarantine on an ambiguous final observation.
+#[cfg(unix)]
+pub struct FreshnessReply {
+    lease: FreshnessLease,
+    stream: std::os::unix::net::UnixStream,
+    expires: std::time::Instant,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FreshnessReplyError {
+    Gate(GateError),
+    Transport(crate::stream::WriteError),
+}
+
 struct FreshnessActive {
     lease: FreshnessLease,
     evidence: FreshnessReadback,
@@ -178,11 +195,11 @@ impl OwnerGate {
     #[cfg(unix)]
     pub fn acquire_freshness(&mut self, authorized: crate::local_auth::AuthorizedFreshness,
         evidence: FreshnessReadback)
-        -> Result<(FreshnessLease, crate::freshness::FreshnessRequest, std::os::unix::net::UnixStream), GateError>
+        -> Result<(FreshnessLease, crate::freshness::FreshnessRequest, FreshnessReply), GateError>
     {
         let (request, stream, expires) = authorized.into_parts().ok_or(GateError::InvalidPlan)?;
         let lease = self.acquire_freshness_inner(request, evidence, expires)?;
-        Ok((lease, request, stream))
+        Ok((lease, request, FreshnessReply { lease, stream, expires }))
     }
 
     fn acquire_freshness_inner(&mut self, request: crate::freshness::FreshnessRequest,
@@ -218,7 +235,7 @@ impl OwnerGate {
 
     /// Final exact readback before release; drift quarantines. Expiry with
     /// unchanged evidence releases containment but must discard the reply.
-    /// No signature or socket delivery is implemented by this gate.
+    /// This method alone does not deliver a response or prove a signature.
     pub fn finish_freshness(&mut self, lease: FreshnessLease, evidence: FreshnessReadback)
         -> Result<(), GateError>
     {
@@ -235,6 +252,21 @@ impl OwnerGate {
         self.last_settled = Some(evidence.current);
         self.state = State::Idle;
         if expired { Err(GateError::InvalidEvidence) } else { Ok(()) }
+    }
+
+    /// Finish the exact lease before emitting a single bounded response on
+    /// its original authorized connection. The mutable gate stays borrowed
+    /// through the write. Trusted adapter must retain real cross-process
+    /// exclusion and pass only the verified public signed response bytes.
+    /// Partial I/O is not success; receiver must require exact length + EOF.
+    #[cfg(unix)]
+    pub fn finish_freshness_and_reply(&mut self, reply: FreshnessReply,
+        evidence: FreshnessReadback, signed_public_response: &[u8])
+        -> Result<(), FreshnessReplyError>
+    {
+        self.finish_freshness(reply.lease, evidence).map_err(FreshnessReplyError::Gate)?;
+        crate::stream::write_freshness_response(reply.stream, signed_public_response, reply.expires)
+            .map_err(FreshnessReplyError::Transport)
     }
 
     /// Uncertain final readback cannot release the read-only lease.
@@ -607,5 +639,34 @@ mod freshness_tests {
         assert_eq!(gate.finish_freshness(lease, evidence.clone()), Err(GateError::InvalidEvidence));
         let next = gate.acquire_freshness_inner(request, evidence.clone(), expiry()).unwrap();
         gate.finish_freshness(next, evidence).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reply_only_after_exact_finish_on_bound_connection() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+        let (request, evidence) = fixture();
+        for drift in [false, true] {
+            let mut gate = OwnerGate::new([2; 16]).unwrap();
+            let expires = expiry();
+            let lease = gate.acquire_freshness_inner(request, evidence.clone(), expires).unwrap();
+            let (socket, mut client) = UnixStream::pair().unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let reply = FreshnessReply { lease, stream: socket, expires };
+            let mut final_evidence = evidence.clone();
+            if drift { final_evidence.slot = 4; }
+            let result = gate.finish_freshness_and_reply(reply, final_evidence, b"public response");
+            let mut bytes = Vec::new();
+            client.read_to_end(&mut bytes).unwrap();
+            if drift {
+                assert_eq!(result, Err(FreshnessReplyError::Gate(GateError::InvalidEvidence)));
+                assert!(bytes.is_empty());
+            } else {
+                assert_eq!(result, Ok(()));
+                assert_eq!(&bytes[..4], &15u32.to_be_bytes());
+                assert_eq!(&bytes[4..], b"public response");
+            }
+        }
     }
 }

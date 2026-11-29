@@ -34,6 +34,19 @@ struct PeerOwnerFrameSmoke {
                 rosterEpoch: epoch, expectedRevision: revision, serverPublicKey: server,
                 clientPublicKey: client, operation: .revoke(slot: slot)) == nil)
         }
+        let freshVector = try String(contentsOfFile: "Tests/build/peer_owner_freshness_vector.hex", encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonce = Data((113...144).map { UInt8($0) })
+        func freshness(_ nonce: Data, generationID: UUID = generation) -> Data? {
+            MacPeerOwnerRequestFrame.encodeFreshness(requestID: request, daemonGeneration: generationID,
+                rosterEpoch: epoch, expectedRevision: revision, serverPublicKey: server,
+                clientPublicKey: client, nonce: nonce)
+        }
+        precondition(freshness(nonce)?.map { String(format: "%02x", Int($0)) }.joined() == freshVector)
+        for invalid in [Data(), Data(repeating: 0, count: 32), Data(repeating: 1, count: 31), Data(repeating: 1, count: 33)] {
+            precondition(freshness(invalid) == nil)
+        }
+        precondition(freshness(nonce, generationID: zero) == nil)
         print("Swift/Rust shared peer owner request golden vectors passed")
     }
 }

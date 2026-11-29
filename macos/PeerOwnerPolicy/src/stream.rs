@@ -4,7 +4,7 @@
 //! A successful read only returns an untrusted request, never a capability.
 
 use crate::{UntrustedRequest, FRAME_LEN};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
@@ -88,6 +88,41 @@ fn read_before(stream: &mut UnixStream, output: &mut [u8], deadline: Instant)
             Err(_) => return Err(ReadError::Io),
         }
     }
+}
+
+pub const MAX_FRESHNESS_RESPONSE: usize = 8192;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteError { InvalidLength, Deadline, Io }
+
+/// One bounded public response: 4-byte big-endian length + payload + EOF.
+/// Only the gate's connection-bound reply path can call this crate-private
+/// writer. No retry or fresh timeout after partial write.
+pub(crate) fn write_freshness_response(mut stream: UnixStream, payload: &[u8], expires: Instant)
+    -> Result<(), WriteError>
+{
+    if payload.is_empty() || payload.len() > MAX_FRESHNESS_RESPONSE {
+        return Err(WriteError::InvalidLength);
+    }
+    let deadline = expires.min(Instant::now().checked_add(MAX_BUDGET).ok_or(WriteError::Deadline)?);
+    let prefix = (payload.len() as u32).to_be_bytes();
+    for mut part in [prefix.as_slice(), payload] {
+        while !part.is_empty() {
+            let remaining = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+                .ok_or(WriteError::Deadline)?;
+            stream.set_write_timeout(Some(remaining)).map_err(|_| WriteError::Io)?;
+            match stream.write(part) {
+                Ok(0) => return Err(WriteError::Io),
+                Ok(n) => part = &part[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) =>
+                    return Err(WriteError::Deadline),
+                Err(_) => return Err(WriteError::Io),
+            }
+        }
+    }
+    if Instant::now() >= deadline { return Err(WriteError::Deadline); }
+    stream.shutdown(std::net::Shutdown::Write).map_err(|_| WriteError::Io)
 }
 
 #[cfg(test)]
@@ -195,5 +230,22 @@ mod tests {
         writer.write_all(&frame).unwrap();
         writer.shutdown(Shutdown::Write).unwrap();
         assert_eq!(read_freshness_request(reader, Duration::from_secs(2)).unwrap().0.nonce(), [5; 32]);
+    }
+
+    #[test]
+    fn reply_refuses_empty_oversized_and_expired_before_bytes() {
+        for (payload, expired, expected) in [
+            (vec![], false, WriteError::InvalidLength),
+            (vec![1; MAX_FRESHNESS_RESPONSE + 1], false, WriteError::InvalidLength),
+            (vec![1], true, WriteError::Deadline),
+        ] {
+            let (writer, mut reader) = UnixStream::pair().unwrap();
+            reader.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let expires = if expired { Instant::now() } else { Instant::now() + Duration::from_secs(2) };
+            assert_eq!(write_freshness_response(writer, &payload, expires), Err(expected));
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).unwrap();
+            assert!(bytes.is_empty());
+        }
     }
 }

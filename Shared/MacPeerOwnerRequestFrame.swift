@@ -46,4 +46,21 @@ enum MacPeerOwnerRequestFrame {
         bytes.append(slot)
         return bytes.count == byteCount ? bytes : nil
     }
+
+    static let freshnessByteCount = 161
+
+    /// Distinct read-only SAPF request. The caller must already possess an
+    /// independently authorized enrollment intent and current generation.
+    /// This encoder cannot mint an owner grant or open a socket.
+    static func encodeFreshness(requestID: UUID, daemonGeneration: UUID, rosterEpoch: UUID,
+        expectedRevision: UInt64, serverPublicKey: String, clientPublicKey: String, nonce: Data) -> Data? {
+        guard nonce.count == 32, nonce.contains(where: { $0 != 0 }),
+              var bytes = encode(requestID: requestID, daemonGeneration: daemonGeneration,
+                rosterEpoch: rosterEpoch, expectedRevision: expectedRevision,
+                serverPublicKey: serverPublicKey, clientPublicKey: clientPublicKey, operation: .enroll)
+              else { return nil }
+        bytes[3] = 0x46 // SAPF, not SAPO
+        bytes.append(nonce)
+        return bytes.count == freshnessByteCount ? bytes : nil
+    }
 }
