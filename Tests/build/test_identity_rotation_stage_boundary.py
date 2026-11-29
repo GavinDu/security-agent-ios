@@ -34,6 +34,12 @@ class IdentityRotationStageBoundaryTests(unittest.TestCase):
             self.assertIn(expected, gate)
         recovery = source.split("static func recoverRotationCandidate", 1)[1]
         self.assertIn("IdentityRotationStagePolicy.recover(", recovery)
+        self.assertIn("expectedCandidatePublicKey: expectedCandidatePublicKey", recovery)
+        policy = (ROOT / "Shared/IdentityRotationStagePolicy.swift").read_text()
+        stable = policy.split("private static func verifyStable(", 1)[1].split("private static func verify(", 1)[0]
+        self.assertIn("receipt.candidatePublicKey != expectedCandidate", stable)
+        self.assertIn("guard after == data", stable)
+        self.assertIn("guard try readActivePublicKey() == binding.activePublicKey", stable)
         self.assertIn("rotationActivePublicKey(binding: binding)", recovery)
         self.assertNotIn("SecItemAdd(", recovery)
         self.assertNotIn("generateCandidate:", recovery)
