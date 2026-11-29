@@ -113,6 +113,16 @@ pub struct AuthorizedFreshness {
 }
 
 impl AuthorizedFreshness {
+    pub(crate) fn context(&self) -> Option<(crate::freshness::FreshnessRequest, Instant)> {
+        if Instant::now() >= self.expires { return None; }
+        Some((self.request, self.expires))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(request: crate::freshness::FreshnessRequest, stream: UnixStream, expires: Instant) -> Self {
+        Self { request, stream, expires }
+    }
+
     pub(crate) fn into_parts(self) -> Option<(crate::freshness::FreshnessRequest, UnixStream, Instant)> {
         if Instant::now() >= self.expires { return None; }
         Some((self.request, self.stream, self.expires))

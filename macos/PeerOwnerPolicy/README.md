@@ -91,3 +91,27 @@ UUID tuple byte order and unsigned big-endian revision. Linux Swift and the
 Rust decoder consume the same two golden vectors in Tests/build; native
 XCTest checks the same literal vectors and invalid inputs. No UI, socket
 caller, privileged grant issuance or mutation is wired to the encoder.
+
+## Trusted freshness owner executor
+
+`OwnerGate::serve_freshness` consumes an already authenticated connected
+request on one synchronous owner worker. It refuses busy, quarantined or
+expired input before backend callbacks, obtains an initial authoritative
+journal/inventory/pinned-signer observation, acquires the Rust transaction
+guard, asks a trusted backend to sign and verify the exact public response,
+and always obtains a final observation after the signing attempt. Missing
+or different final observations (including signer drift) quarantine without
+reply. Signing failure or invalid response length with exact final evidence
+closes without reply; expiry cannot deliver. Successful reply uses only the
+original socket under the same borrow. Panic after acquisition drops the
+guard, closes the socket and quarantines. No raw lease or socket is passed
+to the backend.
+
+This adapter contract is not a live signer, journal, process fence or listener.
+The real owner must hold an independently established cross-process fence
+throughout the call and bound the backend I/O under the supplied expiry. A
+synchronous callback cannot be preempted by this library; late/failed final
+readback must quarantine. Run on a bounded worker, not Swift MainActor. The
+backend must independently authenticate signer custody, generate canonical
+signed bytes and verify both signatures and exact nonce; structural checks
+alone are not cryptographic evidence. No live enrollment or Go added.
