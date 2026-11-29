@@ -10,7 +10,18 @@ class FreshEnrollmentWireBoundaryTests(unittest.TestCase):
             self.assertIn(token, src)
         method = src.split("func verifyWire(", 1)[1].split("private func consume()", 1)[0]
         self.assertLess(method.index("try consume()"), method.index("EnrollmentFreshnessResponseWire.parse(bytes)"))
-        self.assertIn("signed.canonicalWireBytes()", (ROOT / "Tests/build/mac_enrollment_freshness_issuer_smoke.swift").read_text())
+        # The owner now consumes the encoded response instead of exposing it
+        # after release. Check both encoding/dispatch and the received bytes.
+        issuer = (ROOT / "macos/AgentMac/MacEnrollmentFreshnessIssuer.swift").read_text()
+        smoke = (ROOT / "Tests/build/mac_enrollment_freshness_issuer_smoke.swift").read_text()
+        self.assertIn("let wire = response.canonicalWireBytes()", issuer)
+        self.assertIn("return Prepared(record: final, observation: after, wire: wire)", issuer)
+        self.assertIn("signedPublicResponse: prepared.wire", issuer)
+        self.assertIn("let wire = await owner.deliveredWire()!", smoke)
+        self.assertIn("wire = signedPublicResponse", smoke)
+        self.assertIn("session.verifyWire(wire, readPersistedPin:", smoke)
+        self.assertNotIn("owner.release(", issuer)
+        self.assertIn("async -> MacFreshnessIssuanceResult", issuer)
 
     def test_local_readback_no_write_or_live_caller(self):
         src = (ROOT / "Shared/SecretStore.swift").read_text()
