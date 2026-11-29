@@ -92,6 +92,78 @@ fn read_before(stream: &mut UnixStream, output: &mut [u8], deadline: Instant)
 
 pub const MAX_FRESHNESS_RESPONSE: usize = 8192;
 
+/// Read one bounded public response on an owned Mac-local connection.
+/// Validate the four-byte prefix before allocation, use one absolute
+/// deadline for prefix, payload AND EOF, and drop the stream on every
+/// outcome. Call only after sending the exact request and half-closing the
+/// write side. Returned bytes are UNTRUSTED; the client must independently
+/// verify canonical framing, nonce, identity and both signatures. This is
+/// not an iOS remote transport or proof of OS peer identity.
+pub fn read_freshness_response(mut stream: UnixStream, budget: Duration)
+    -> Result<Vec<u8>, ReadError>
+{
+    if budget.is_zero() || budget > MAX_BUDGET {
+        return Err(ReadError::InvalidBudget);
+    }
+    let deadline = Instant::now().checked_add(budget).ok_or(ReadError::InvalidBudget)?;
+    // This reader consumes the descriptor. Use nonblocking reads rather
+    // than changing SO_RCVTIMEO between prefix/payload/EOF, including
+    // after the peer has shut down or closed (Darwin/Linux differ).
+    // The caller must not retain descriptor aliases. Never use on MainActor.
+    stream.set_nonblocking(true).map_err(|_| ReadError::Io)?;
+    let mut prefix = [0u8; 4];
+    read_all_before(&mut stream, &mut prefix, deadline)?;
+    let length = u32::from_be_bytes(prefix) as usize;
+    if length == 0 || length > MAX_FRESHNESS_RESPONSE {
+        return Err(ReadError::InvalidFrame);
+    }
+    let mut payload = vec![0u8; length];
+    read_all_before(&mut stream, &mut payload, deadline)?;
+    let mut extra = [0u8; 1];
+    if read_response_before(&mut stream, &mut extra, deadline)? != 0 {
+        return Err(ReadError::TrailingData);
+    }
+    Ok(payload)
+}
+
+fn read_all_before(stream: &mut UnixStream, mut output: &mut [u8], deadline: Instant)
+    -> Result<(), ReadError>
+{
+    while !output.is_empty() {
+        let count = read_response_before(stream, output, deadline)?;
+        if count == 0 { return Err(ReadError::Truncated); }
+        output = &mut output[count..];
+    }
+    Ok(())
+}
+
+
+// A single absolute budget is checked before and after each nonblocking
+// read. A bounded pause only on WouldBlock avoids busy-spinning; it never
+// renews the deadline or retries a failed transaction. Other I/O errors,
+// including connection reset, must not be interpreted as orderly EOF.
+fn read_response_before(stream: &mut UnixStream, output: &mut [u8], deadline: Instant)
+    -> Result<usize, ReadError>
+{
+    loop {
+        if Instant::now() >= deadline { return Err(ReadError::Deadline); }
+        match stream.read(output) {
+            Ok(count) => {
+                if Instant::now() >= deadline { return Err(ReadError::Deadline); }
+                return Ok(count);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let left = deadline.checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero()).ok_or(ReadError::Deadline)?;
+                std::thread::sleep(left.min(Duration::from_millis(1)));
+            }
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => return Err(ReadError::Deadline),
+            Err(_) => return Err(ReadError::Io),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteError { InvalidLength, Deadline, Io }
 
@@ -248,4 +320,66 @@ mod tests {
             assert!(bytes.is_empty());
         }
     }
+
+    #[test]
+    fn response_reader_interoperates_with_writer_at_size_bound() {
+        for length in [1, MAX_FRESHNESS_RESPONSE] {
+            let (writer, mut reader) = UnixStream::pair().unwrap();
+            let expected = vec![42; length];
+            let payload = expected.clone();
+            // Mirror the actual request/response contract, not a bare
+            // socket with an open client write half.
+            reader.write_all(&crate::freshness::frame()).unwrap();
+            reader.shutdown(Shutdown::Write).unwrap();
+            let send = thread::spawn(move || {
+                let (_, writer) = read_freshness_request(writer, Duration::from_secs(2)).unwrap();
+                write_freshness_response(writer, &payload, Instant::now() + Duration::from_secs(2)).unwrap();
+            });
+            let result = read_freshness_response(reader, Duration::from_secs(2));
+            send.join().unwrap();
+            assert_eq!(result, Ok(expected));
+        }
+    }
+
+    #[test]
+    fn response_reader_accepts_complete_buffer_after_writer_closed() {
+        let (writer, reader) = UnixStream::pair().unwrap();
+        reader.shutdown(Shutdown::Write).unwrap();
+        write_freshness_response(writer, b"ok", Instant::now() + Duration::from_secs(2)).unwrap();
+        assert_eq!(read_freshness_response(reader, Duration::from_secs(2)), Ok(b"ok".to_vec()));
+    }
+
+    #[test]
+    fn response_reader_rejects_bad_lengths_truncation_and_trailing_bytes() {
+        for (frame, error) in [
+            (vec![0, 0, 0], ReadError::Truncated),
+            (vec![0, 0, 0, 0], ReadError::InvalidFrame),
+            (((MAX_FRESHNESS_RESPONSE + 1) as u32).to_be_bytes().to_vec(), ReadError::InvalidFrame),
+            (u32::MAX.to_be_bytes().to_vec(), ReadError::InvalidFrame),
+            (vec![0, 0, 0, 2, 1], ReadError::Truncated),
+            (vec![0, 0, 0, 1, 1, 2], ReadError::TrailingData),
+        ] {
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            writer.write_all(&frame).unwrap();
+            writer.shutdown(Shutdown::Write).unwrap();
+            assert_eq!(read_freshness_response(reader, Duration::from_secs(2)), Err(error));
+        }
+    }
+
+    #[test]
+    fn response_reader_requires_eof_and_refuses_invalid_budgets() {
+        for frame in [vec![0, 0], vec![0, 0, 0, 2, 1], vec![0, 0, 0, 1, 1]] {
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            writer.write_all(&frame).unwrap();
+            // Keep the peer open: neither partial frame nor complete
+            // frame without EOF is accepted at the absolute deadline.
+            assert_eq!(read_freshness_response(reader, Duration::from_millis(100)), Err(ReadError::Deadline));
+            drop(writer);
+        }
+        for budget in [Duration::ZERO, Duration::from_secs(6)] {
+            let (reader, _writer) = UnixStream::pair().unwrap();
+            assert_eq!(read_freshness_response(reader, budget), Err(ReadError::InvalidBudget));
+        }
+    }
+
 }

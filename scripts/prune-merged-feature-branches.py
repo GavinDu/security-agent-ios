@@ -17,6 +17,7 @@ import urllib.request
 REPOSITORY = "GavinDu/security-agent-ios"
 # Add further branches only in a reviewed PR with exact merge/tree evidence.
 CANDIDATES = (
+    ("feature/bounded-freshness-response-reader", 259),
     ("feature/swift-rust-freshness-transport", 258),  # fast-forward reuse after #257 merged
     ("feature/rust-freshness-owner-gate", 253),
     ("feature/fresh-enrollment-response-codec", 252),
