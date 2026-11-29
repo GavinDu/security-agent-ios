@@ -17,6 +17,7 @@ enum SharedKeychain {
         case missingSecret
         case invalidSecret
         case unboundPreSharedKey
+        case pendingPSKProvisioning
         case osStatus(OSStatus)
 
         var errorDescription: String? {
@@ -25,6 +26,7 @@ enum SharedKeychain {
             case .missingSecret: return "WireGuard identity not found; open the app to pair."
             case .invalidSecret: return "Invalid or mismatched WireGuard key stored in Keychain."
             case .unboundPreSharedKey: return "Legacy preshared key is not bound to this peer. Authenticated reprovisioning is required; no automatic no-PSK fallback is permitted."
+            case .pendingPSKProvisioning: return "Pending preshared key provisioning requires authenticated recovery before connecting."
             case .osStatus(let status): return "Keychain error \(status)."
             }
         }
@@ -280,6 +282,19 @@ enum SharedKeychain {
         })
     }
 
+    /// Presence-only query: the transport never receives staged secret bytes.
+    private static func pskStageExists() throws -> Bool {
+        var q = try query(pskStageAccount)
+        q[kSecReturnData as String] = false
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        let status = SecItemCopyMatching(q as CFDictionary, nil)
+        switch status {
+        case errSecSuccess: return true
+        case errSecItemNotFound: return false
+        default: throw KeychainError.osStatus(status)
+        }
+    }
+
     /// Only the exact client identity already selected for this codec can
     /// select a bound PSK. The legacy account is validated but never used.
     static func boundPreSharedKey(serverPublicKey: String, clientPrivateKey: Data,
@@ -289,11 +304,18 @@ enum SharedKeychain {
             .publicKey.rawRepresentation.base64EncodedString()
         let legacyPresent = try optionalPreSharedKey() != nil
         guard !legacyPresent else { throw KeychainError.unboundPreSharedKey }
+        let pendingStage = try pskStageExists()
         let record = try read(boundPSKAccount)
         do {
-            return try PeerPSKBindingPolicy.select(serverPublicKey: serverPublicKey,
+            let selected = try PeerPSKBindingPolicy.select(serverPublicKey: serverPublicKey,
                 clientPublicKey: clientPublicKey, legacyPresent: legacyPresent, boundRecord: record,
-                requirement: requirement)
+                requirement: requirement, pendingStagePresent: pendingStage)
+            guard try pskStageExists() == false else {
+                throw PeerPSKBindingPolicy.SelectionError.pendingStage
+            }
+            return selected
+        } catch PeerPSKBindingPolicy.SelectionError.pendingStage {
+            throw KeychainError.pendingPSKProvisioning
         } catch {
             throw KeychainError.invalidSecret
         }
@@ -308,15 +330,7 @@ enum SharedKeychain {
                                         secret: Data) throws -> PeerPSKBindingPolicy.StageReceipt {
         try PeerPSKBindingPolicy.stageInitial(serverPublicKey: serverPublicKey,
             requirement: requirement, secret: secret,
-            verifyLocalState: {
-                let active = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: existingIdentity())
-                    .publicKey.rawRepresentation.base64EncodedString()
-                guard active == requirement.clientPublicKey,
-                      let profile = SharedProfileStore.load(),
-                      profile.publicKey == serverPublicKey, profile.requiredPSK == nil,
-                      try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
-                      try read(rotationStageAccount) == nil else { throw KeychainError.invalidSecret }
-            },
+            verifyLocalState: { try verifyInitialPSKLocalState(serverPublicKey: serverPublicKey, requirement: requirement) },
             readStage: { try read(pskStageAccount) },
             insertIfAbsent: { bytes in
                 var q = try query(pskStageAccount)
@@ -328,6 +342,29 @@ enum SharedKeychain {
                     throw KeychainError.osStatus(status)
                 }
             })
+    }
+
+    /// Read-only recovery; caller must hold the authenticated cross-store
+    /// lease and already know the exact secret via a protected transcript.
+    /// This cannot create a missing record or authorize remote commit.
+    static func recoverInitialPreSharedKey(serverPublicKey: String,
+                                          requirement: PeerPSKRequirement,
+                                          expectedSecret: Data) throws -> PeerPSKBindingPolicy.StageReceipt {
+        try PeerPSKBindingPolicy.recoverInitial(serverPublicKey: serverPublicKey,
+            requirement: requirement, expectedSecret: expectedSecret,
+            verifyLocalState: { try verifyInitialPSKLocalState(serverPublicKey: serverPublicKey, requirement: requirement) },
+            readStage: { try read(pskStageAccount) })
+    }
+
+    private static func verifyInitialPSKLocalState(serverPublicKey: String,
+                                                  requirement: PeerPSKRequirement) throws {
+        let active = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: existingIdentity())
+            .publicKey.rawRepresentation.base64EncodedString()
+        guard active == requirement.clientPublicKey,
+              let profile = SharedProfileStore.load(),
+              profile.publicKey == serverPublicKey, profile.requiredPSK == nil,
+              try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
+              try read(rotationStageAccount) == nil else { throw KeychainError.invalidSecret }
     }
 
     /// Local readback gate only. Rotation of PSK-protected peers requires

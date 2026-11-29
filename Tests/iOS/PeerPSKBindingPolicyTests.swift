@@ -108,6 +108,50 @@ final class PeerPSKBindingPolicyTests: XCTestCase {
         XCTAssertEqual(writes, 1)
     }
 
+    func testPendingStageBlocksEverySelectionShape() throws {
+        let server = key(42), client = key(7)
+        let bound = try record(server: server, client: client, secret: Data(repeating: 8, count: 32))
+        for marker in [nil, Optional(requirement)] {
+            for candidate in [nil, Optional(bound)] {
+                XCTAssertThrowsError(try PeerPSKBindingPolicy.select(serverPublicKey: server,
+                    clientPublicKey: client, legacyPresent: false, boundRecord: candidate,
+                    requirement: marker, pendingStagePresent: true)) {
+                    XCTAssertEqual($0 as? PeerPSKBindingPolicy.SelectionError, .pendingStage)
+                }
+            }
+        }
+    }
+
+    func testReadOnlyStageRecoveryRequiresExactStableWinner() throws {
+        let server = key(42), secret = Data(repeating: 8, count: 32)
+        var stored: Data?
+        let receipt = try PeerPSKBindingPolicy.stageInitial(serverPublicKey: server,
+            requirement: requirement, secret: secret, verifyLocalState: {},
+            readStage: { stored }, insertIfAbsent: { stored = $0 })
+        let original = stored
+        func recover(_ expected: Data, _ marker: PeerPSKRequirement,
+                     verify: () throws -> Void = {}, read: () throws -> Data?) throws -> PeerPSKBindingPolicy.StageReceipt {
+            try PeerPSKBindingPolicy.recoverInitial(serverPublicKey: server,
+                requirement: marker, expectedSecret: expected, verifyLocalState: verify, readStage: read)
+        }
+        XCTAssertEqual(try recover(secret, requirement, read: { stored }), receipt)
+        XCTAssertThrowsError(try recover(Data(repeating: 9, count: 32), requirement, read: { stored }))
+        XCTAssertThrowsError(try recover(secret, .init(transactionID: UUID(), clientPublicKey: key(7)), read: { stored }))
+        XCTAssertThrowsError(try recover(secret, requirement, read: { nil }))
+        var reads = 0
+        XCTAssertThrowsError(try recover(secret, requirement, read: {
+            reads += 1
+            return reads == 1 ? stored : nil
+        })) { XCTAssertEqual($0 as? PeerPSKBindingPolicy.StageError, .missingWinner) }
+        enum Changed: Error { case local }
+        var checks = 0
+        XCTAssertThrowsError(try recover(secret, requirement, verify: {
+            checks += 1
+            if checks == 2 { throw Changed.local }
+        }, read: { stored }))
+        XCTAssertEqual(stored, original)
+    }
+
     func testInitialStageReadbackAndLocalStateFailure() throws {
         enum Local: Error, Equatable { case changed }
         let secret = Data(repeating: 8, count: 32), server = key(42)
