@@ -1,6 +1,6 @@
 import Foundation
 
-enum OwnerFFISmokeError: Error { case refused }
+enum OwnerFFISmokeError: Error { case refused, harnessFailure }
 
 // Fixture-only bridge. Context and pointers never escape the synchronous
 // Rust call. Rust independently retains the original absolute expiry.
@@ -87,6 +87,10 @@ func runOwnerFFISmoke(adapter: MacFreshnessJournalSignerAdapter) throws -> Data 
             }
         }
     }
-    guard length > 0, length <= output.count else { throw OwnerFFISmokeError.refused }
+    if length == -1 {
+        guard output.allSatisfy({ $0 == 0 }) else { throw OwnerFFISmokeError.harnessFailure }
+        throw OwnerFFISmokeError.refused
+    }
+    guard length > 0, length <= output.count else { throw OwnerFFISmokeError.harnessFailure }
     return Data(output.prefix(length))
 }

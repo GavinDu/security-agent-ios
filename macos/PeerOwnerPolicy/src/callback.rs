@@ -98,6 +98,17 @@ fn decode_observation(request: &FreshnessRequest, mut bytes: &[u8]) -> Option<Fr
         request_id: original.request_id(), transaction, slot, pending: false }, signing_public_key: signer })
 }
 
+// A refusal is proven only by actual EOF before any byte. A timeout,
+// I/O error or a partial prefix is a failed test, not a clean refusal.
+// Kept separate so the socket behavior is exercised on Linux as well.
+#[cfg(any(test, all(target_os = "macos", feature = "ffi-smoke")))]
+fn empty_reply(stream: &mut std::os::unix::net::UnixStream, timeout: std::time::Duration) -> bool {
+    use std::io::Read;
+    if timeout.is_zero() || timeout > crate::stream::MAX_BUDGET ||
+        stream.set_read_timeout(Some(timeout)).is_err() { return false; }
+    matches!(stream.read(&mut [0u8; 1]), Ok(0))
+}
+
 // A fixture-only export, absent from default builds. It creates a local
 // socketpair and an explicit synthetic trusted approval for CI; it is not
 // an enrollment API and must never be shipped in a signed daemon.
@@ -111,7 +122,7 @@ mod smoke {
     #[no_mangle]
     pub unsafe extern "C" fn sa_owner_freshness_smoke(context: *mut c_void,
         frame: *const u8, frame_len: usize, observe: Callback, sign: Callback,
-        output: *mut u8, capacity: usize) -> usize {
+        output: *mut u8, capacity: usize) -> isize {
         if context.is_null() || frame.is_null() || output.is_null()
             || frame_len != crate::freshness::FRESHNESS_FRAME_LEN
             || capacity != stream::MAX_FRESHNESS_RESPONSE { return 0; }
@@ -126,13 +137,22 @@ mod smoke {
             let authorized = local_auth::authorize_freshness(owner, grant, Duration::from_secs(2)).ok()?;
             let mut gate = OwnerGate::new(request.original().generation()).ok()?;
             let mut backend = unsafe { CallbackBackend::new(context, observe, sign) };
-            if gate.serve_freshness(authorized, &mut backend) != FreshnessServiceResult::Delivered {
-                return None;
+            let result = gate.serve_freshness(authorized, &mut backend);
+            match result {
+                FreshnessServiceResult::Quarantined | FreshnessServiceResult::Contained |
+                    FreshnessServiceResult::Refused(_) => {
+                    // A refusal is distinct from setup failure or ambiguous
+                    // transport failure. Do not silently pass if any byte
+                    // was emitted, EOF is absent or the read fails.
+                    return empty_reply(&mut client, Duration::from_secs(2)).then_some(-1);
+                }
+                FreshnessServiceResult::ReplyFailed(_) => return None,
+                FreshnessServiceResult::Delivered => {}
             }
             let response = stream::read_freshness_response(client, Duration::from_secs(2)).ok()?;
             if response.len() > capacity { return None; }
             unsafe { std::ptr::copy_nonoverlapping(response.as_ptr(), output, response.len()) };
-            Some(response.len())
+            Some(response.len() as isize)
         }).ok().flatten().unwrap_or(0)
     }
 }
@@ -140,6 +160,22 @@ mod smoke {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn refusal_requires_actual_empty_eof_not_partial_reply_or_timeout() {
+        use std::{io::Write, os::unix::net::UnixStream, time::Duration};
+        let budget = Duration::from_millis(30);
+        let (owner, mut client) = UnixStream::pair().unwrap();
+        drop(owner);
+        assert!(empty_reply(&mut client, budget));
+        let (mut owner, mut client) = UnixStream::pair().unwrap();
+        owner.write_all(&[0]).unwrap();
+        drop(owner);
+        assert!(!empty_reply(&mut client, budget));
+        let (_owner, mut client) = UnixStream::pair().unwrap();
+        assert!(!empty_reply(&mut client, budget));
+        assert!(!empty_reply(&mut client, Duration::ZERO));
+    }
+
     #[test]
     fn projection_rejects_lengths_and_noncanonical_rosters() {
         let request = FreshnessRequest::decode(&crate::freshness::frame()).unwrap();
