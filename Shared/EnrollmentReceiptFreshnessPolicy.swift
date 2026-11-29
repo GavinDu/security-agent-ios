@@ -50,6 +50,45 @@ struct EnrollmentFreshnessGrant: Codable, Equatable {
     }
 }
 
+/// Public wire framing only. Both signatures and local challenge must
+/// still be verified by the single-use session. No pin or secret on wire.
+struct EnrollmentFreshnessResponseWire: Equatable, Sendable {
+    let grantBytes: Data
+    let grantSignature: Data
+    let receiptBytes: Data
+    let receiptSignature: Data
+
+    static let maxBytes = 8192
+    private struct Record: Codable {
+        let version: Int
+        let grantBytes: Data
+        let grantSignature: Data
+        let receiptBytes: Data
+        let receiptSignature: Data
+    }
+
+    func canonicalBytes() -> Data? {
+        guard (1...EnrollmentFreshnessGrant.maxBytes).contains(grantBytes.count),
+              (1...MacEnrollmentAddressReceipt.maxBytes).contains(receiptBytes.count),
+              grantSignature.count == 64, receiptSignature.count == 64 else { return nil }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let bytes = try? encoder.encode(Record(version: 1, grantBytes: grantBytes,
+                  grantSignature: grantSignature, receiptBytes: receiptBytes, receiptSignature: receiptSignature)),
+              (1...Self.maxBytes).contains(bytes.count) else { return nil }
+        return bytes
+    }
+
+    fileprivate static func parse(_ bytes: Data) -> Self? {
+        guard (1...maxBytes).contains(bytes.count),
+              let record = try? JSONDecoder().decode(Record.self, from: bytes),
+              record.version == 1 else { return nil }
+        let response = Self(grantBytes: record.grantBytes, grantSignature: record.grantSignature,
+            receiptBytes: record.receiptBytes, receiptSignature: record.receiptSignature)
+        return response.canonicalBytes() == bytes ? response : nil
+    }
+}
+
 /// One in-memory attempt, local monotonic 30-second deadline; never persisted
 /// or resumed. Independent pin must be read from the trusted local store,
 /// and the request must already belong to an authenticated enrollment intent.
@@ -101,9 +140,31 @@ actor EnrollmentReceiptFreshnessSession {
     /// or VPN activation. Pin callback is trusted local storage, not wire data.
     func verify(grantBytes: Data, grantSignature: Data, receiptBytes: Data, receiptSignature: Data,
                 readPersistedPin: () throws -> Data) throws -> VerifiedEnrollmentReceiptPolicy.Verified {
+        try consume()
+        return try verifyConsumed(grantBytes: grantBytes, grantSignature: grantSignature,
+            receiptBytes: receiptBytes, receiptSignature: receiptSignature, readPersistedPin: readPersistedPin)
+    }
+
+    /// Consume before even parsing untrusted framing; malformed wire cannot
+    /// leave a challenge reusable. No independent parse/verify bypass here.
+    func verifyWire(_ bytes: Data, readPersistedPin: () throws -> Data)
+        throws -> VerifiedEnrollmentReceiptPolicy.Verified {
+        try consume()
+        guard let wire = EnrollmentFreshnessResponseWire.parse(bytes) else { throw Failure.wrongGrant }
+        return try verifyConsumed(grantBytes: wire.grantBytes, grantSignature: wire.grantSignature,
+            receiptBytes: wire.receiptBytes, receiptSignature: wire.receiptSignature,
+            readPersistedPin: readPersistedPin)
+    }
+
+    private func consume() throws {
         guard !spent else { throw Failure.spent }
         spent = true
         guard now() < deadline, !Task.isCancelled else { throw Failure.expired }
+    }
+
+    private func verifyConsumed(grantBytes: Data, grantSignature: Data,
+        receiptBytes: Data, receiptSignature: Data, readPersistedPin: () throws -> Data)
+        throws -> VerifiedEnrollmentReceiptPolicy.Verified {
         guard let grant = EnrollmentFreshnessGrant.parse(grantBytes),
               grant.nonce == challenge.nonce, grant.requestID == challenge.requestID,
               grant.serverPublicKey == challenge.serverPublicKey,

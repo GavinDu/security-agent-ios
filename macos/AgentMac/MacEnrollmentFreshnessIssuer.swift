@@ -44,6 +44,11 @@ struct MacFreshEnrollmentResponse: Equatable, Sendable {
     let grantBytes: Data
     let grantSignature: Data
     let receipt: MacSignedEnrollmentReceipt
+
+    func canonicalWireBytes() -> Data? {
+        EnrollmentFreshnessResponseWire(grantBytes: grantBytes, grantSignature: grantSignature,
+            receiptBytes: receipt.receiptBytes, receiptSignature: receipt.signature).canonicalBytes()
+    }
 }
 
 /// Read-only issuance under ONE challenge-bound authenticated replay lease.

@@ -39,8 +39,8 @@ import Foundation
             })
         let response = await issuer.issue(intent: intent, challenge: challenge, expectedSigner: pin)
         let signed = response!
-        let verified = try await session.verify(grantBytes: signed.grantBytes, grantSignature: signed.grantSignature,
-            receiptBytes: signed.receipt.receiptBytes, receiptSignature: signed.receipt.signature, readPersistedPin: { pin })
+        let wire = signed.canonicalWireBytes()!
+        let verified = try await session.verifyWire(wire, readPersistedPin: { pin })
         precondition(verified.requestID == request)
         let counts = await owner.counts()
         precondition(counts == [1, 2, 1])

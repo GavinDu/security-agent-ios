@@ -203,6 +203,38 @@ enum SharedKeychain {
             trust: .init(signingPublicKey: pin, expected: expected))
     }
 
+    /// Read-only local precondition for future authenticated enrollment.
+    /// Never generate an identity, migrate a pin, or write preferences here.
+    private static func freshnessPin(server: String, client: String) throws -> Data {
+        let active = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: existingIdentity())
+            .publicKey.rawRepresentation.base64EncodedString()
+        guard active == client, let profile = SharedProfileStore.load(),
+              profile.publicKey == server, profile.requiredPSK == nil,
+              try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
+              try read(pskStageAccount) == nil, try read(rotationStageAccount) == nil
+              else { throw KeychainError.invalidSecret }
+        return try existingEnrollmentSigningPin(server: server, client: client)
+    }
+
+    /// The caller must establish an authorized local request independently.
+    /// No network caller, Keychain mutation or native profile activation.
+    static func beginEnrollmentFreshness(requestID: UUID, server: String, client: String)
+        throws -> EnrollmentReceiptFreshnessSession {
+        let pin = try freshnessPin(server: server, client: client)
+        return try EnrollmentReceiptFreshnessSession(requestID: requestID,
+            serverPublicKey: server, clientPublicKey: client, independentlyPinnedSigner: pin)
+    }
+
+    /// Only the locally created session determines identity/context. Recheck
+    /// current profile, identity and pin inside the one-shot actor twice.
+    static func verifyFreshEnrollmentResponse(_ bytes: Data, session: EnrollmentReceiptFreshnessSession)
+        async throws -> VerifiedEnrollmentReceiptPolicy.Verified {
+        let challenge = await session.challenge
+        return try await session.verifyWire(bytes, readPersistedPin: {
+            try freshnessPin(server: challenge.serverPublicKey, client: challenge.clientPublicKey)
+        })
+    }
+
     /// Future authenticated client transaction owner only. No UI or tunnel
     /// caller. The independently pinned signing identity and expected
     /// receipt context must already have been established out of band.
