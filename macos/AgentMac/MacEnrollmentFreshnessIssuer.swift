@@ -82,6 +82,19 @@ struct MacFreshEnrollmentResponse: Equatable, Sendable {
     let grantSignature: Data
     let receipt: MacSignedEnrollmentReceipt
 
+    /// Shared exact signature verification used by both issuance paths.
+    func verifies(eligible: MacFreshEnrollmentEligibility, expectedSigner: Data) -> Bool {
+        guard grantBytes == eligible.grantBytes,
+              grantSignature.count == 64,
+              receipt.receiptBytes == eligible.receipt.canonicalBytes(),
+              let key = try? Curve25519.Signing.PublicKey(rawRepresentation: expectedSigner)
+              else { return false }
+        return key.isValidSignature(grantSignature,
+            for: EnrollmentFreshnessGrant.signingMessage(eligible.grantBytes)) &&
+            key.isValidSignature(receipt.signature,
+                for: VerifiedEnrollmentReceiptPolicy.signingMessage(receiptBytes: receipt.receiptBytes))
+    }
+
     func canonicalWireBytes() -> Data? {
         EnrollmentFreshnessResponseWire(grantBytes: grantBytes, grantSignature: grantSignature,
             receiptBytes: receipt.receiptBytes, receiptSignature: receipt.signature).canonicalBytes()
@@ -159,14 +172,7 @@ actor MacEnrollmentFreshnessIssuer {
               (try? readSigner(journal.serverPublicKey)) == expectedSigner,
               !Task.isCancelled,
               let response = try? sign(eligible, expectedSigner),
-              response.grantBytes == eligible.grantBytes,
-              response.grantSignature.count == 64,
-              response.receipt.receiptBytes == eligible.receipt.canonicalBytes(),
-              let key = try? Curve25519.Signing.PublicKey(rawRepresentation: expectedSigner),
-              key.isValidSignature(response.grantSignature,
-                  for: EnrollmentFreshnessGrant.signingMessage(eligible.grantBytes)),
-              key.isValidSignature(response.receipt.signature,
-                  for: VerifiedEnrollmentReceiptPolicy.signingMessage(receiptBytes: response.receipt.receiptBytes)),
+              response.verifies(eligible: eligible, expectedSigner: expectedSigner),
               !Task.isCancelled,
               let after = try? await owner.initialInventory(lease: lease),
               let final = try? journal.load(), final == record,
@@ -178,5 +184,90 @@ actor MacEnrollmentFreshnessIssuer {
               let wire = response.canonicalWireBytes(),
               !Task.isCancelled else { return nil }
         return Prepared(record: final, observation: after, wire: wire)
+    }
+}
+
+
+/// Concrete synchronous Swift journal/signing half of the Rust freshness
+/// executor. The caller owns a genuine authenticated Rust transaction and
+/// process fence; these values do not establish either. Never call from UI,
+/// MainActor or an untrusted RPC. No raw socket, lease release or secret
+/// export, no bootstrap or commissioning on a read failure.
+struct MacFreshnessJournalSignerAdapter {
+    enum Failure: Error, Equatable { case expired, invalidEvidence, changedEvidence, invalidSignature }
+    struct Observation: Equatable {
+        let lease: MacPeerMutationLease
+        let challenge: EnrollmentReceiptFreshnessSession.Challenge
+        let record: MacPeerRosterRecord
+        let inventory: MacPeerPublicInventory.Snapshot
+        let signingPublicKey: Data
+        fileprivate init(lease: MacPeerMutationLease, challenge: EnrollmentReceiptFreshnessSession.Challenge,
+                         record: MacPeerRosterRecord, inventory: MacPeerPublicInventory.Snapshot,
+                         signingPublicKey: Data) {
+            self.lease = lease
+            self.challenge = challenge
+            self.record = record
+            self.inventory = inventory
+            self.signingPublicKey = signingPublicKey
+        }
+    }
+    let journal: MacPeerRosterJournal
+    let lease: MacPeerMutationLease
+    let challenge: EnrollmentReceiptFreshnessSession.Challenge
+    let expectedSigner: Data
+    // Owner supplies its remaining monotonic approval budget; never renew it
+    // inside a callback. The future FFI must translate remaining duration,
+    // not compare Rust Instant with Swift ContinuousClock ticks.
+    let deadline: ContinuousClock.Instant
+    let capture: () throws -> MacPeerMutationObservation
+    let readSigner: () throws -> Data
+    let sign: (MacFreshEnrollmentEligibility, Data) throws -> MacFreshEnrollmentResponse
+
+    private func checkDeadline() throws {
+        guard ContinuousClock().now < deadline else { throw Failure.expired }
+    }
+
+    /// Reopen the real durable journal, capture complete owner inventory and
+    /// read the independent pinned signer. Check exact record again after I/O.
+    /// The real owner still supplies process exclusion and bounded callbacks.
+    func observe() throws -> Observation {
+        try checkDeadline()
+        guard lease.serverPublicKey == journal.serverPublicKey,
+              challenge.serverPublicKey == journal.serverPublicKey,
+              expectedSigner.count == 32, expectedSigner.contains(where: { $0 != 0 }),
+              expectedSigner != Data(base64Encoded: challenge.serverPublicKey),
+              expectedSigner != Data(base64Encoded: challenge.clientPublicKey)
+              else { throw Failure.invalidEvidence }
+        let record = try journal.load()
+        try checkDeadline()
+        let observation = try capture()
+        guard MacFreshEnrollmentEligibility.current(record: record, lease: lease,
+                observation: observation, challenge: challenge) != nil else { throw Failure.invalidEvidence }
+        try checkDeadline()
+        let signer = try readSigner()
+        guard signer == expectedSigner else { throw Failure.changedEvidence }
+        guard try journal.load() == record else { throw Failure.changedEvidence }
+        try checkDeadline()
+        return Observation(lease: lease, challenge: challenge, record: record,
+            inventory: observation.inventory, signingPublicKey: signer)
+    }
+
+    /// Only the trusted Rust sign-and-verify callback may consume this
+    /// bounded public payload. It must independently observe again and
+    /// complete the original socket transaction before releasing its fence.
+    /// Do not use returned bytes as authority for profile activation.
+    func signAndVerify(initial: Observation) throws -> Data {
+        guard try observe() == initial else { throw Failure.changedEvidence }
+        let observed = MacPeerMutationObservation(lease: lease, transactionID: nil,
+                                                  inventory: initial.inventory)
+        guard let eligible = MacFreshEnrollmentEligibility.current(record: initial.record, lease: lease,
+                observation: observed, challenge: challenge) else { throw Failure.invalidEvidence }
+        try checkDeadline()
+        let response = try sign(eligible, expectedSigner)
+        guard response.verifies(eligible: eligible, expectedSigner: expectedSigner),
+              let wire = response.canonicalWireBytes() else { throw Failure.invalidSignature }
+        guard try observe() == initial else { throw Failure.changedEvidence }
+        try checkDeadline()
+        return wire
     }
 }

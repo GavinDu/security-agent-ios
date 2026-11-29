@@ -81,11 +81,71 @@ import Foundation
         await owner.setDrift()
         let drift = await issuer.issue(intent: intent, challenge: challenge, expectedSigner: pin)
         precondition(drift == .aborted(.invalidEvidence, .quarantined))
+        // Exercise the synchronous backend using the real fsynced journal
+        // and actual CryptoKit signatures, with a synthetic owner inventory
+        // and in-memory signer storage. No signed Keychain assertion here.
+        let adapterSession = try EnrollmentReceiptFreshnessSession(requestID: request, serverPublicKey: server,
+            clientPublicKey: client, independentlyPinnedSigner: pin)
+        let adapterChallenge = await adapterSession.challenge
+        let lease = MacPeerMutationLease(id: UUID(), daemonGeneration: UUID(), serverPublicKey: server, intent: intent)
+        var adapterDrift = false
+        var adapterPin = pin
+        var signCalls = 0
+        func adapter(deadline: ContinuousClock.Instant = ContinuousClock().now.advanced(by: .seconds(5)),
+                     corruptSignature: Bool = false) -> MacFreshnessJournalSignerAdapter {
+            MacFreshnessJournalSignerAdapter(journal: journal, lease: lease, challenge: adapterChallenge,
+                expectedSigner: pin, deadline: deadline,
+                capture: { .init(lease: lease, transactionID: nil,
+                    inventory: inventory(server, adapterDrift ? [] : plan.after)) },
+                readSigner: { adapterPin }, sign: { eligible, expected in
+                    signCalls += 1
+                    let signed = try MacEnrollmentSignerPolicy.signFresh(eligible, expectedSigner: expected,
+                        readRecord: { record })
+                    if corruptSignature {
+                        return MacFreshEnrollmentResponse(grantBytes: signed.grantBytes,
+                            grantSignature: Data(repeating: 0, count: 64), receipt: signed.receipt)
+                    }
+                    return signed
+                })
+        }
+        let backend = adapter()
+        let initial = try backend.observe()
+        let adapterWire = try backend.signAndVerify(initial: initial)
+        let adapterVerified = try await adapterSession.verifyWire(adapterWire, readPersistedPin: { pin })
+        precondition(adapterVerified.requestID == request && signCalls == 1)
+        let finalObservation = try backend.observe()
+        precondition(finalObservation == initial)
+        adapterPin = Data(repeating: 1, count: 32)
+        do {
+            _ = try backend.signAndVerify(initial: initial)
+            preconditionFailure("changed signer reached signing")
+        } catch MacFreshnessJournalSignerAdapter.Failure.changedEvidence {}
+        adapterPin = pin
+        adapterDrift = true
+        do {
+            _ = try backend.signAndVerify(initial: initial)
+            preconditionFailure("changed inventory reached signing")
+        } catch MacFreshnessJournalSignerAdapter.Failure.invalidEvidence {}
+        adapterDrift = false
+        precondition(signCalls == 1)
+        do {
+            _ = try adapter(deadline: ContinuousClock().now).observe()
+            preconditionFailure("expired callback accepted")
+        } catch MacFreshnessJournalSignerAdapter.Failure.expired {}
+        do {
+            _ = try adapter(corruptSignature: true).signAndVerify(initial: initial)
+            preconditionFailure("invalid grant signature accepted")
+        } catch MacFreshnessJournalSignerAdapter.Failure.invalidSignature {}
+
         let current = await coordinator.snapshot()
         let revoke = await coordinator.prepare(.revoke(plan.after[0]), expected: current,
             readback: inventory(server, plan.after), terminalWriteFenced: true)!
         let revoked = await coordinator.resolve(id: revoke.id, readback: inventory(server, []), terminalWriteFenced: true)
         precondition(revoked == .committed)
+        do {
+            _ = try backend.observe()
+            preconditionFailure("revoked receipt reached backend")
+        } catch MacFreshnessJournalSignerAdapter.Failure.invalidEvidence {}
         let noSign = MacEnrollmentFreshnessIssuer(journal: journal, owner: owner,
             sign: { _, _ in fatalError("revoked receipt reached signing") }, readSigner: { _ in pin })
         let stale = await noSign.issue(intent: intent, challenge: challenge, expectedSigner: pin)
