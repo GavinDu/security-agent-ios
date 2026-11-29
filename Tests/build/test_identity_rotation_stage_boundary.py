@@ -83,3 +83,24 @@ class IdentityRotationStageBoundaryTests(unittest.TestCase):
         callback = resolved.split("provider.setTunnelNetworkSettings(settings)", 1)[1].split("self.connect(host:", 1)[0]
         self.assertIn(token, callback)
         self.assertIn("self.fail(error)", callback)
+
+    def test_cooperating_writers_and_transport_hold_same_lifetime_lease(self):
+        source = (ROOT / "Shared/SecretStore.swift").read_text()
+        for name, end in (
+            ("stageInitialPreSharedKey", "recoverInitialPreSharedKey"),
+            ("persistRotationIntent", "recoverRotationIntent"),
+            ("stageRotationCandidate", "recoverRotationCandidate"),
+        ):
+            body = source.split("static func " + name, 1)[1].split("static func " + end, 1)[0]
+            self.assertLess(body.index("acquireCredentialLifetimeLease()"), body.index("SecItemAdd"))
+            self.assertIn("defer { withExtendedLifetime(lease) {} }", body)
+        transport = (ROOT / "ios/PacketTunnel/BoringTunTransport.swift").read_text()
+        self.assertLess(transport.index("self.credentialLease = try"), transport.index("requireCredentialStartupClear()"))
+        teardown = transport.split("private func teardown()", 1)[1]
+        self.assertLess(teardown.index("codec = nil"), teardown.index("credentialLease = nil"))
+        self.assertEqual(transport.count("credentialLease = nil"), 1)
+        lock = (ROOT / "Shared/CredentialLifetimeLease.swift").read_text()
+        for token in ("O_NOFOLLOW", "O_CLOEXEC", "LOCK_EX | LOCK_NB", "Darwin.fstat", "Darwin.lstat", "Darwin.close"):
+            self.assertIn(token, lock)
+        self.assertNotIn("unlink(", lock)
+        self.assertIn("credential_lifetime_lease_smoke.swift", (ROOT / ".github/workflows/validate.yml").read_text())

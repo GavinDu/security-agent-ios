@@ -285,6 +285,13 @@ enum SharedKeychain {
         })
     }
 
+    /// Shared App Group lifetime exclusion for participating tunnel and
+    /// credential writers. No blocking wait on the caller's queue.
+    static func acquireCredentialLifetimeLease() throws -> CredentialLifetimeLease {
+        try CredentialLifetimeLease.acquire(in: FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: AgentConstants.appGroup))
+    }
+
     /// Presence-only query for rotation records. Do not return candidate
     /// private bytes or even decode an intent on the ordinary tunnel path.
     private static func rotationRecordExists(_ account: String) throws -> Bool {
@@ -359,7 +366,9 @@ enum SharedKeychain {
     static func stageInitialPreSharedKey(serverPublicKey: String,
                                         requirement: PeerPSKRequirement,
                                         secret: Data) throws -> PeerPSKBindingPolicy.StageReceipt {
-        try PeerPSKBindingPolicy.stageInitial(serverPublicKey: serverPublicKey,
+        let lease = try acquireCredentialLifetimeLease()
+        defer { withExtendedLifetime(lease) {} }
+        return try PeerPSKBindingPolicy.stageInitial(serverPublicKey: serverPublicKey,
             requirement: requirement, secret: secret,
             verifyLocalState: { try verifyInitialPSKLocalState(serverPublicKey: serverPublicKey, requirement: requirement) },
             readStage: { try read(pskStageAccount) },
@@ -415,7 +424,9 @@ enum SharedKeychain {
     /// No dispatch or activation follows from successful local persistence.
     static func persistRotationIntent(_ intent: IdentityRotationIntentPolicy.Intent)
         throws -> IdentityRotationIntentPolicy.Intent {
-        try IdentityRotationIntentPolicy.persist(intent,
+        let lease = try acquireCredentialLifetimeLease()
+        defer { withExtendedLifetime(lease) {} }
+        return try IdentityRotationIntentPolicy.persist(intent,
             readIntent: { try read(rotationIntentAccount) },
             recoverStage: { candidate in
                 try recoverRotationCandidate(binding: intent.binding, expectedCandidatePublicKey: candidate)
@@ -448,6 +459,8 @@ enum SharedKeychain {
     /// or discarded until the authenticated rotation protocol is implemented.
     static func stageRotationCandidate(binding: IdentityRotationStagePolicy.Binding)
         throws -> IdentityRotationStagePolicy.Receipt {
+        let lease = try acquireCredentialLifetimeLease()
+        defer { withExtendedLifetime(lease) {} }
         func publicKey(_ secret: Data) throws -> String {
             try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: secret)
                 .publicKey.rawRepresentation.base64EncodedString()

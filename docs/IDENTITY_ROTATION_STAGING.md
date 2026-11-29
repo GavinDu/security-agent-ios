@@ -83,3 +83,22 @@ quiesced by this change. The future credential owner must enforce exclusive
 app/extension lifetime fencing, quiesce existing sessions, and recover or
 clear records only after exact authorized commit. Signed acceptance #263
 remains deferred; no live rotation dispatch or activation is introduced.
+
+## Cooperative lifetime exclusion
+
+A single stable App Group lock inode, opened without symlink following and
+checked for regular file, owner, mode, link count and matching inode before
+and after nonblocking exclusive flock, is retained by ordinary PacketTunnel
+startup through codec teardown. Initial PSK stage, rotation stage and intent
+persistence acquire the same lock for their synchronous storage operation;
+busy or inaccessible lock blocks rather than waiting. Never unlink the
+production lock. The descriptor closes on lease destruction/process death;
+separate native Mac process and iOS descriptor regressions exercise exclusion.
+
+This is cooperative exclusion among the participating paths, not signed
+App Group acceptance, protection against an untrusted group member, or a
+complete credential transaction lease. App profile and native preference
+writers are not yet covered; candidate handshake/cutover and remote daemon
+owner are not implemented. Cancellation of OS I/O is not terminal drain
+proof: the real owner must explicitly stop and verify old-session terminal
+state before dispatch or credential mutation. Signed #263 remains deferred.
