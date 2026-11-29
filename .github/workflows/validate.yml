@@ -472,6 +472,20 @@ jobs:
             macos/AgentMac/MacEnrollmentSignerPolicy.swift macos/AgentMac/MacEnrollmentReceiptIssuer.swift \
             Tests/build/mac_enrollment_freshness_issuer_smoke.swift
           "$RUNNER_TEMP/mac-enrollment-freshness-tests"
+      - name: Execute linked Rust Swift freshness owner smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_TARGET_DIR="$RUNNER_TEMP/peer-owner-ffi" cargo +1.90.0 build --locked --offline --features ffi-smoke --manifest-path macos/PeerOwnerPolicy/Cargo.toml
+          swiftc -swift-version 5 -D OWNER_FFI_SMOKE -import-objc-header Tests/build/owner_freshness_ffi.h -o "$RUNNER_TEMP/owner-freshness-ffi-tests" \
+            Shared/CanonicalWireGuardPublicKeyPolicy.swift Shared/UniqueFlatJSONObjectPolicy.swift \
+            Shared/IPhonePairingImportPolicy.swift Shared/MacPeerAddressAllocationPolicy.swift \
+            Shared/MacPeerPublicInventory.swift Shared/VerifiedEnrollmentReceiptPolicy.swift Shared/MacSignedEnrollmentReceipt.swift \
+            Shared/EnrollmentReceiptFreshnessPolicy.swift Shared/MacPeerOwnerRequestFrame.swift macos/AgentMac/MacEnrollmentFreshnessIssuer.swift \
+            macos/AgentMac/MacEnrollmentSignerPolicy.swift macos/AgentMac/MacEnrollmentReceiptIssuer.swift \
+            Tests/build/owner_freshness_ffi.swift Tests/build/mac_enrollment_freshness_issuer_smoke.swift \
+            "$RUNNER_TEMP/peer-owner-ffi/debug/libsecurity_agent_peer_owner_policy.a"
+          "$RUNNER_TEMP/owner-freshness-ffi-tests"
       - name: Generate clean macOS project
         shell: bash
         run: |

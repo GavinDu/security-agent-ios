@@ -17,6 +17,9 @@ pub mod gate;
 pub mod freshness;
 
 #[cfg(unix)]
+pub mod callback;
+
+#[cfg(unix)]
 pub mod local_auth;
 
 pub const FRAME_LEN: usize = 129;
