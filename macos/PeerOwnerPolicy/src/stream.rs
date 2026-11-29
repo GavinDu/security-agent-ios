@@ -142,7 +142,7 @@ fn read_all_before(stream: &mut UnixStream, mut output: &mut [u8], deadline: Ins
 // read. A bounded pause only on WouldBlock avoids busy-spinning; it never
 // renews the deadline or retries a failed transaction. Other I/O errors,
 // including connection reset, must not be interpreted as orderly EOF.
-fn read_response_before(stream: &mut UnixStream, output: &mut [u8], deadline: Instant)
+pub(crate) fn read_response_before(stream: &mut UnixStream, output: &mut [u8], deadline: Instant)
     -> Result<usize, ReadError>
 {
     loop {

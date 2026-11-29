@@ -103,10 +103,13 @@ fn decode_observation(request: &FreshnessRequest, mut bytes: &[u8]) -> Option<Fr
 // Kept separate so the socket behavior is exercised on Linux as well.
 #[cfg(any(test, all(target_os = "macos", feature = "ffi-smoke")))]
 fn empty_reply(stream: &mut std::os::unix::net::UnixStream, timeout: std::time::Duration) -> bool {
-    use std::io::Read;
-    if timeout.is_zero() || timeout > crate::stream::MAX_BUDGET ||
-        stream.set_read_timeout(Some(timeout)).is_err() { return false; }
-    matches!(stream.read(&mut [0u8; 1]), Ok(0))
+    if timeout.is_zero() || timeout > crate::stream::MAX_BUDGET { return false; }
+    let Some(deadline) = Instant::now().checked_add(timeout) else { return false; };
+    // Darwin may reject SO_RCVTIMEO on an already-disconnected Unix
+    // socket. Use the same nonblocking absolute-deadline reader as the
+    // normal response path. Reset/error/partial data still fail closed.
+    if stream.set_nonblocking(true).is_err() { return false; }
+    matches!(crate::stream::read_response_before(stream, &mut [0u8; 1], deadline), Ok(0))
 }
 
 // A fixture-only export, absent from default builds. It creates a local
