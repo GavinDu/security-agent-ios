@@ -56,4 +56,30 @@ final class AsyncUnderlayDNSCancellationTests: XCTestCase {
         release.signal()
         wait(for: [canceledCallback], timeout: 0.25)
     }
+
+    func testCancelledImmediateTimeoutCannotDeliverAlreadyQueuedCallback() {
+        let callbackQueue = DispatchQueue(label: "canceled-underlay-immediate-timeout")
+        let entered = expectation(description: "callback queue blocked")
+        let release = DispatchSemaphore(value: 0)
+        callbackQueue.async {
+            entered.fulfill()
+            release.wait()
+        }
+        wait(for: [entered], timeout: 15)
+        let callback = expectation(description: "canceled immediate timeout result")
+        callback.isInverted = true
+        let resolver = AsyncUnderlayDNSResolver(lookup: { _ in
+            XCTFail("Zero deadline started DNS worker")
+            return []
+        })
+        let cancellation = resolver.resolve(
+            host: "no-time.test", timeout: 0, callbackQueue: callbackQueue
+        ) { _ in callback.fulfill() }
+        cancellation.cancel()
+        release.signal()
+        let drained = expectation(description: "callback queue drained")
+        callbackQueue.async { drained.fulfill() }
+        wait(for: [drained], timeout: 15)
+        wait(for: [callback], timeout: 0.25)
+    }
 }
