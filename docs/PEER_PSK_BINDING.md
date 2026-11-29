@@ -50,3 +50,20 @@ profile activation or network exchange is added. The future authenticated
 owner must serialize this with identity and profile changes, recover an
 ambiguous pending stage, and prove both endpoints before enabling a commit.
 A local readback is not remote authorization or evidence of a handshake.
+
+## Pending-stage startup containment and exact read-only recovery
+
+An unresolved initial PSK stage blocks new BoringTun codec selection even
+when the committed record and public marker are absent. The transport queries
+only stage presence, never its secret bytes, before and after selection. A
+present malformed stage also blocks; Keychain read errors fail closed. This
+is a startup gate, not an atomic cross-process fence or a mechanism to stop
+an already running tunnel. The future authenticated provisioning owner must
+fence startup, existing sessions and all writers before staging or committing.
+
+Read-only recovery requires the authenticated owner to already know the exact
+secret from a protected transcript; it checks the exact canonical record and
+local prerequisites twice, returns only the public receipt, and never writes,
+activates, or deletes a stage. Missing, changed or conflicting stages fail
+closed. Recovery of later commit phases, secure transcript persistence,
+bilateral commit, and the authenticated channel remain outstanding under #21.

@@ -86,6 +86,32 @@ struct PeerPSKBindingSmoke {
             preconditionFailure("missing persisted winner accepted")
         } catch PeerPSKBindingPolicy.StageError.missingWinner {}
         precondition(inserts == 1)
-        print("Peer-bound PSK selection, initial staging and legacy fail-closed policy passed")
+        let recovered = try PeerPSKBindingPolicy.recoverInitial(serverPublicKey: server,
+            requirement: requirement, expectedSecret: secret, verifyLocalState: {}, readStage: { staged })
+        precondition(recovered == receipt)
+        do {
+            _ = try PeerPSKBindingPolicy.recoverInitial(serverPublicKey: server, requirement: requirement,
+                expectedSecret: Data(repeating: 9, count: 32), verifyLocalState: {}, readStage: { staged })
+            preconditionFailure("different recovery secret accepted")
+        } catch PeerPSKBindingPolicy.StageError.conflict {}
+        var recoveryReads = 0
+        do {
+            _ = try PeerPSKBindingPolicy.recoverInitial(serverPublicKey: server, requirement: requirement,
+                expectedSecret: secret, verifyLocalState: {}, readStage: {
+                    recoveryReads += 1
+                    return recoveryReads == 1 ? staged : nil
+                })
+            preconditionFailure("vanished recovery stage accepted")
+        } catch PeerPSKBindingPolicy.StageError.missingWinner {}
+        for marker in [nil, Optional(requirement)] {
+            for candidate in [nil, Optional(bound)] {
+                do {
+                    _ = try PeerPSKBindingPolicy.select(serverPublicKey: server, clientPublicKey: client,
+                        legacyPresent: false, boundRecord: candidate, requirement: marker, pendingStagePresent: true)
+                    preconditionFailure("pending stage permitted tunnel selection")
+                } catch PeerPSKBindingPolicy.SelectionError.pendingStage {}
+            }
+        }
+        print("Peer-bound PSK selection, staging, recovery and pending-stage fail-closed policy passed")
     }
 }

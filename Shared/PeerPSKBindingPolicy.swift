@@ -27,7 +27,7 @@ struct PeerPSKRequirement: Codable, Equatable, Sendable {
 /// provisioning; the future authenticated transaction owner must create it.
 /// No secret is exposed in public profile, QR or roster metadata.
 enum PeerPSKBindingPolicy {
-    enum SelectionError: Error, Equatable { case unboundLegacy, invalidBinding, invalidRecord, missingRequired, unexpectedRecord }
+    enum SelectionError: Error, Equatable { case unboundLegacy, invalidBinding, invalidRecord, missingRequired, unexpectedRecord, pendingStage }
     private struct Record: Codable {
         let version: Int
         let serverPublicKey: String
@@ -50,17 +50,8 @@ enum PeerPSKBindingPolicy {
                              secret: Data, verifyLocalState: () throws -> Void,
                              readStage: () throws -> Data?,
                              insertIfAbsent: (Data) throws -> Void) throws -> StageReceipt {
-        guard requirement.isValid(serverPublicKey: serverPublicKey),
-              secret.count == 32, secret.contains(where: { $0 != 0 }) else {
-            throw StageError.invalidInput
-        }
-        let record = Record(version: 2, serverPublicKey: serverPublicKey,
-                            clientPublicKey: requirement.clientPublicKey,
-                            transactionID: requirement.transactionID, presharedKey: secret)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let expected = try encoder.encode(record)
-        guard (1...2048).contains(expected.count) else { throw StageError.invalidInput }
+        let expected = try expectedStageRecord(serverPublicKey: serverPublicKey,
+                                               requirement: requirement, secret: secret)
         try verifyLocalState()
         if let existing = try readStage() {
             guard existing == expected else { throw StageError.conflict }
@@ -76,9 +67,45 @@ enum PeerPSKBindingPolicy {
         return StageReceipt(serverPublicKey: serverPublicKey, requirement: requirement)
     }
 
+    /// Recover only the exact stage whose secret the authenticated owner
+    /// already knows. Missing or different data is never permission to insert
+    /// or activate. No secret is returned and no remote proof is asserted.
+    static func recoverInitial(serverPublicKey: String, requirement: PeerPSKRequirement,
+                               expectedSecret: Data, verifyLocalState: () throws -> Void,
+                               readStage: () throws -> Data?) throws -> StageReceipt {
+        let expected = try expectedStageRecord(serverPublicKey: serverPublicKey,
+                                               requirement: requirement, secret: expectedSecret)
+        try verifyLocalState()
+        guard let before = try readStage() else { throw StageError.missingWinner }
+        guard before == expected else { throw StageError.conflict }
+        try verifyLocalState()
+        guard let after = try readStage() else { throw StageError.missingWinner }
+        guard after == expected else { throw StageError.conflict }
+        return StageReceipt(serverPublicKey: serverPublicKey, requirement: requirement)
+    }
+
+    private static func expectedStageRecord(serverPublicKey: String, requirement: PeerPSKRequirement,
+                                            secret: Data) throws -> Data {
+        guard requirement.isValid(serverPublicKey: serverPublicKey),
+              secret.count == 32, secret.contains(where: { $0 != 0 }) else {
+            throw StageError.invalidInput
+        }
+        let record = Record(version: 2, serverPublicKey: serverPublicKey,
+                            clientPublicKey: requirement.clientPublicKey,
+                            transactionID: requirement.transactionID, presharedKey: secret)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let expected = try encoder.encode(record)
+        guard (1...2048).contains(expected.count) else { throw StageError.invalidInput }
+        return expected
+    }
+
     static func select(serverPublicKey: String, clientPublicKey: String,
                        legacyPresent: Bool, boundRecord: Data?,
-                       requirement: PeerPSKRequirement?) throws -> Data? {
+                       requirement: PeerPSKRequirement?, pendingStagePresent: Bool = false) throws -> Data? {
+        // An unresolved provisioning stage is not permission to use either
+        // a previous committed key or the default no-PSK handshake.
+        guard !pendingStagePresent else { throw SelectionError.pendingStage }
         // A legacy global key has no authenticated peer binding. Never
         // silently ignore it or fall back to a no-PSK handshake.
         guard !legacyPresent else { throw SelectionError.unboundLegacy }
