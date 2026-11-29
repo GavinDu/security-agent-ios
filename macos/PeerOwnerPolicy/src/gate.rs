@@ -186,6 +186,49 @@ impl Drop for FreshnessTransaction<'_> {
     }
 }
 
+/// One authoritative observation, including the independently pinned
+/// signing identity. The trusted backend must capture journal and complete
+/// inventory under its real exclusive fence, not from client fields.
+#[cfg(unix)]
+#[derive(Clone, PartialEq, Eq)]
+pub struct FreshnessObservation {
+    pub readback: FreshnessReadback,
+    pub signing_public_key: [u8; 32],
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreshnessBackendFailure;
+
+/// Synchronous trusted-owner adapter. The same caller must hold the actual
+/// cross-process fence for the entire service call, including socket write.
+/// The implementation must enforce its own bounded I/O and honor deadlines;
+/// Rust cannot preempt a blocking callback. Final observation must either
+/// prove containment or fail, even when the approval has expired.
+/// Never implement this with data supplied by an untrusted request handler.
+#[cfg(unix)]
+pub trait FreshnessBackend {
+    fn observe(&mut self, request: &crate::freshness::FreshnessRequest,
+        expires: std::time::Instant) -> Result<FreshnessObservation, FreshnessBackendFailure>;
+
+    /// Only canonical public response bytes, signed and verified against the
+    /// exact observation and request, including the nonce and pinned signer.
+    /// This crate does not implement the cryptographic signer or verifier.
+    fn sign_and_verify(&mut self, request: &crate::freshness::FreshnessRequest,
+        initial: &FreshnessObservation, expires: std::time::Instant)
+        -> Result<Vec<u8>, FreshnessBackendFailure>;
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FreshnessServiceResult {
+    Delivered,
+    Refused(GateError),
+    Contained,
+    Quarantined,
+    ReplyFailed(FreshnessReplyError),
+}
+
 struct FreshnessActive {
     lease: FreshnessLease,
     evidence: FreshnessReadback,
@@ -277,6 +320,62 @@ impl OwnerGate {
     {
         let (_, request, reply) = self.acquire_freshness(authorized, evidence)?;
         Ok(FreshnessTransaction { gate: self, request, reply: Some(reply), terminal: false })
+    }
+
+    /// Execute one authorized read-only operation on the owner worker.
+    /// No reply bytes escape to the adapter after settlement. No callback
+    /// can get a detached socket or lease. This is not a live listener,
+    /// a grant issuer, a process fence, or an implementation of signing.
+    #[cfg(unix)]
+    pub fn serve_freshness(&mut self, authorized: crate::local_auth::AuthorizedFreshness,
+        backend: &mut impl FreshnessBackend) -> FreshnessServiceResult
+    {
+        match self.state {
+            State::Idle => {},
+            State::Quarantined => return FreshnessServiceResult::Refused(GateError::Quarantined),
+            _ => return FreshnessServiceResult::Refused(GateError::Busy),
+        }
+        let Some((request, expires)) = authorized.context() else {
+            return FreshnessServiceResult::Refused(GateError::Expired);
+        };
+        // An unavailable authoritative observation is an uncertain owner
+        // state, not permission to accept another operation.
+        // Reserve a conservative state before calling untrusted-to-the-gate
+        // external I/O so an unwind during initial observation cannot leave
+        // the owner apparently healthy. Only a successful observation
+        // restores Idle for this single acquisition.
+        self.state = State::Quarantined;
+        let initial = match backend.observe(&request, expires) {
+            Ok(value) if nonzero(&value.signing_public_key) => value,
+            _ => return FreshnessServiceResult::Quarantined,
+        };
+        self.state = State::Idle;
+        let transaction = match self.begin_freshness_transaction(authorized, initial.readback.clone()) {
+            Ok(value) => value,
+            Err(error) => return FreshnessServiceResult::Refused(error),
+        };
+        let response = if std::time::Instant::now() < expires {
+            backend.sign_and_verify(transaction.request(), &initial, expires).ok()
+        } else { None };
+        // Even on signing failure, require a genuine final observation.
+        // Signer drift is just as ambiguous as journal/inventory drift.
+        let final_observation = backend.observe(transaction.request(), expires).ok();
+        if final_observation.as_ref() != Some(&initial) {
+            let _ = transaction.abort(None);
+            return FreshnessServiceResult::Quarantined;
+        }
+        let Some(response) = response.filter(|bytes| !bytes.is_empty()
+            && bytes.len() <= crate::stream::MAX_FRESHNESS_RESPONSE) else {
+            return match transaction.abort(Some(initial.readback)) {
+                Ok(FreshnessAbortDisposition::Contained) => FreshnessServiceResult::Contained,
+                _ => FreshnessServiceResult::Quarantined,
+            };
+        };
+        match transaction.finish(initial.readback, &response) {
+            Ok(()) => FreshnessServiceResult::Delivered,
+            Err(FreshnessReplyError::Gate(GateError::Expired)) => FreshnessServiceResult::Contained,
+            Err(error) => FreshnessServiceResult::ReplyFailed(error),
+        }
     }
 
     fn acquire_freshness_inner(&mut self, request: crate::freshness::FreshnessRequest,
@@ -901,6 +1000,144 @@ mod freshness_tests {
             let next = gate.acquire_freshness_inner(request, evidence.clone(), expiry());
             if mode < 2 { gate.finish_freshness(next.unwrap(), evidence.clone()).unwrap(); }
             else { assert!(matches!(next, Err(GateError::Quarantined))); }
+        }
+    }
+
+
+    #[cfg(unix)]
+    struct ServiceFixture {
+        initial: FreshnessObservation,
+        final_observation: Result<FreshnessObservation, FreshnessBackendFailure>,
+        response: Result<Vec<u8>, FreshnessBackendFailure>,
+        calls: Vec<&'static str>,
+        panic_on_sign: bool,
+        panic_on_initial: bool,
+    }
+
+    #[cfg(unix)]
+    impl FreshnessBackend for ServiceFixture {
+        fn observe(&mut self, request: &freshness::FreshnessRequest, _: Instant)
+            -> Result<FreshnessObservation, FreshnessBackendFailure>
+        {
+            assert_eq!(request.nonce(), [5; 32]);
+            if self.calls.is_empty() {
+                self.calls.push("initial");
+                if self.panic_on_initial { panic!("synthetic readback failure"); }
+                Ok(self.initial.clone())
+            } else {
+                self.calls.push("final");
+                self.final_observation.clone()
+            }
+        }
+
+        fn sign_and_verify(&mut self, request: &freshness::FreshnessRequest,
+            initial: &FreshnessObservation, _: Instant) -> Result<Vec<u8>, FreshnessBackendFailure>
+        {
+            assert_eq!(request.nonce(), [5; 32]);
+            assert!(*initial == self.initial);
+            self.calls.push("sign");
+            if self.panic_on_sign { panic!("synthetic signer failure"); }
+            self.response.clone()
+        }
+    }
+
+    #[cfg(unix)]
+    fn service_fixture(evidence: FreshnessReadback) -> ServiceFixture {
+        let initial = FreshnessObservation { readback: evidence, signing_public_key: [17; 32] };
+        ServiceFixture { initial: initial.clone(), final_observation: Ok(initial),
+            response: Ok(b"public response".to_vec()), calls: vec![], panic_on_sign: false, panic_on_initial: false }
+    }
+
+    #[cfg(unix)]
+    fn service_socket(request: freshness::FreshnessRequest, expires: Instant)
+        -> (crate::local_auth::AuthorizedFreshness, std::os::unix::net::UnixStream)
+    {
+        let (socket, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        (crate::local_auth::AuthorizedFreshness::fixture(request, socket, expires), client)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn service_only_delivers_after_exact_final_observation() {
+        use std::io::Read;
+        let (request, evidence) = fixture();
+        for mode in 0..7 {
+            let mut gate = OwnerGate::new([2; 16]).unwrap();
+            let mut backend = service_fixture(evidence.clone());
+            match mode {
+                1 => backend.response = Err(FreshnessBackendFailure),
+                2 => backend.response = Ok(vec![0; crate::stream::MAX_FRESHNESS_RESPONSE + 1]),
+                3 => backend.final_observation.as_mut().unwrap().signing_public_key = [18; 32],
+                4 => backend.final_observation.as_mut().unwrap().readback.slot = 4,
+                5 => backend.final_observation = Err(FreshnessBackendFailure),
+                6 => backend.initial.signing_public_key = [0; 32],
+                _ => {},
+            }
+            let (authorized, mut client) = service_socket(request, expiry());
+            let result = gate.serve_freshness(authorized, &mut backend);
+            let mut bytes = Vec::new();
+            client.read_to_end(&mut bytes).unwrap();
+            if mode == 0 {
+                assert_eq!(result, FreshnessServiceResult::Delivered);
+                assert_eq!(&bytes[..4], &15u32.to_be_bytes());
+                assert_eq!(&bytes[4..], b"public response");
+            } else {
+                assert!(bytes.is_empty());
+                assert_eq!(result, if mode < 3 { FreshnessServiceResult::Contained }
+                    else { FreshnessServiceResult::Quarantined });
+            }
+            if mode == 6 { assert_eq!(backend.calls, ["initial"]); }
+            else { assert_eq!(backend.calls, ["initial", "sign", "final"]); }
+            let next = gate.acquire_freshness_inner(request, evidence.clone(), expiry());
+            if mode < 3 { gate.finish_freshness(next.unwrap(), evidence.clone()).unwrap(); }
+            else { assert!(matches!(next, Err(GateError::Quarantined))); }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn service_expired_busy_and_quarantined_refuse_before_callbacks() {
+        use std::io::Read;
+        let (request, evidence) = fixture();
+        let mut gate = OwnerGate::new([2; 16]).unwrap();
+        let mut backend = service_fixture(evidence.clone());
+        let (expired, mut client) = service_socket(request, Instant::now());
+        assert_eq!(gate.serve_freshness(expired, &mut backend), FreshnessServiceResult::Refused(GateError::Expired));
+        let mut bytes = Vec::new();
+        client.read_to_end(&mut bytes).unwrap();
+        assert!(bytes.is_empty());
+        let lease = gate.acquire_freshness_inner(request, evidence.clone(), expiry()).unwrap();
+        for expected in [GateError::Busy, GateError::Quarantined] {
+            let (authorized, mut client) = service_socket(request, expiry());
+            assert_eq!(gate.serve_freshness(authorized, &mut backend), FreshnessServiceResult::Refused(expected));
+            client.read_to_end(&mut bytes).unwrap();
+            assert!(bytes.is_empty());
+            if expected == GateError::Busy { gate.quarantine_freshness(lease).unwrap(); }
+        }
+        assert!(backend.calls.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn service_backend_unwind_closes_and_quarantines() {
+        use std::io::Read;
+        let (request, evidence) = fixture();
+        for initial in [true, false] {
+            let mut gate = OwnerGate::new([2; 16]).unwrap();
+            let mut backend = service_fixture(evidence.clone());
+            backend.panic_on_initial = initial;
+            backend.panic_on_sign = !initial;
+            let (authorized, mut client) = service_socket(request, expiry());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                gate.serve_freshness(authorized, &mut backend)
+            }));
+            assert!(result.is_err());
+            let mut bytes = Vec::new();
+            client.read_to_end(&mut bytes).unwrap();
+            assert!(bytes.is_empty());
+            assert!(matches!(gate.acquire_freshness_inner(request, evidence.clone(), expiry()), Err(GateError::Quarantined)));
         }
     }
 

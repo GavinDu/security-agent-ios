@@ -86,6 +86,7 @@ CANDIDATES = (
     ("feature/enrollment-receipt-freshness", 250),
     ("feature/freshness-owner-transaction-guard", 260),
     ("feature/freshness-journal-signer-adapter", 265),
+    ("feature/freshness-owner-executor", 264),
 )
 
 
