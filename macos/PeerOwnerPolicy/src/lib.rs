@@ -14,6 +14,7 @@ use std::collections::HashSet;
 pub mod stream;
 
 pub mod gate;
+pub mod freshness;
 
 #[cfg(unix)]
 pub mod local_auth;

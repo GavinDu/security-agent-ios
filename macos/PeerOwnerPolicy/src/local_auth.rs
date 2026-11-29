@@ -86,6 +86,56 @@ pub fn authorize(stream: UnixStream, grant: LocalGrant, budget: Duration)
     Ok(AuthorizedRequest { request, stream, expires: grant.expires })
 }
 
+/// Distinct one-use approval for read-only freshness; a mutation grant
+/// cannot be substituted. Caller must independently authorize the nonce.
+pub struct LocalFreshnessGrant {
+    peer: PeerIdentity,
+    expected: crate::freshness::FreshnessRequest,
+    expires: Instant,
+}
+
+impl LocalFreshnessGrant {
+    pub fn from_trusted_approval(peer: PeerIdentity, expected: crate::freshness::FreshnessRequest,
+        lifetime: Duration) -> Result<Self, AuthError>
+    {
+        if lifetime.is_zero() || lifetime > Duration::from_secs(30) {
+            return Err(AuthError::InvalidLifetime);
+        }
+        let expires = Instant::now().checked_add(lifetime).ok_or(AuthError::InvalidLifetime)?;
+        Ok(Self { peer, expected, expires })
+    }
+}
+
+pub struct AuthorizedFreshness {
+    request: crate::freshness::FreshnessRequest,
+    stream: UnixStream,
+    expires: Instant,
+}
+
+impl AuthorizedFreshness {
+    pub(crate) fn into_parts(self) -> Option<(crate::freshness::FreshnessRequest, UnixStream, Instant)> {
+        if Instant::now() >= self.expires { return None; }
+        Some((self.request, self.stream, self.expires))
+    }
+}
+
+pub fn authorize_freshness(stream: UnixStream, grant: LocalFreshnessGrant, budget: Duration)
+    -> Result<AuthorizedFreshness, AuthError>
+{
+    if budget.is_zero() || budget > stream::MAX_BUDGET {
+        return Err(AuthError::Frame(stream::ReadError::InvalidBudget));
+    }
+    let remaining = grant.expires.checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero()).ok_or(AuthError::Expired)?;
+    if peer_identity(&stream)? != grant.peer { return Err(AuthError::WrongPeer); }
+    let (request, stream) = stream::read_freshness_request(stream, budget.min(remaining))
+        .map_err(AuthError::Frame)?;
+    if Instant::now() >= grant.expires { return Err(AuthError::Expired); }
+    if request != grant.expected { return Err(AuthError::WrongIntent); }
+    if peer_identity(&stream)? != grant.peer { return Err(AuthError::WrongPeer); }
+    Ok(AuthorizedFreshness { request, stream, expires: grant.expires })
+}
+
 #[cfg(target_os = "macos")]
 fn peer_identity(stream: &UnixStream) -> Result<PeerIdentity, AuthError> {
     darwin::peer_identity(stream)
@@ -247,5 +297,44 @@ mod tests {
         let mut gate = crate::gate::OwnerGate::new([2; 16]).unwrap();
         let before = crate::PublicRoster::new([42; 32], [2; 16], [3; 16], 7, vec![]).unwrap();
         assert!(matches!(gate.acquire_authorized(expired, before), Err(crate::gate::GateError::InvalidPlan)));
+    }
+}
+
+#[cfg(test)]
+mod freshness_auth_tests {
+    use super::*;
+    use crate::freshness::{self, FreshnessRequest};
+    use std::io::Write;
+    use std::net::Shutdown;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn actual_peer_credentials_bind_exact_nonce_and_frame() {
+        for changed in [false, true] {
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            let peer = peer_identity(&reader).unwrap();
+            let original = freshness::frame();
+            let grant = LocalFreshnessGrant::from_trusted_approval(peer,
+                FreshnessRequest::decode(&original).unwrap(), Duration::from_secs(5)).unwrap();
+            let mut sent = original;
+            if changed { sent[crate::FRAME_LEN] ^= 1; }
+            writer.write_all(&sent).unwrap();
+            writer.shutdown(Shutdown::Write).unwrap();
+            let result = authorize_freshness(reader, grant, Duration::from_secs(2));
+            if changed { assert!(matches!(result, Err(AuthError::WrongIntent))); }
+            else {
+                let (request, _, _) = result.unwrap().into_parts().unwrap();
+                assert_eq!(request.nonce(), [5; 32]);
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn unsupported_platform_refuses_freshness() {
+        let (reader, _writer) = UnixStream::pair().unwrap();
+        let grant = LocalFreshnessGrant::from_trusted_approval(PeerIdentity { uid: 1, gid: 1 },
+            FreshnessRequest::decode(&freshness::frame()).unwrap(), Duration::from_secs(5)).unwrap();
+        assert!(matches!(authorize_freshness(reader, grant, Duration::from_secs(1)), Err(AuthError::UnsupportedPlatform)));
     }
 }

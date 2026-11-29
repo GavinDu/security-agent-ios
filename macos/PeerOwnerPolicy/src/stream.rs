@@ -27,14 +27,30 @@ pub enum ReadError {
 /// depends on remote input. Errors close the stream; success returns the
 /// same owned connection for a future bounded response. No response
 /// protocol is implemented here.
-pub fn read_single_request(mut stream: UnixStream, budget: Duration)
+pub fn read_single_request(stream: UnixStream, budget: Duration)
     -> Result<(UntrustedRequest, UnixStream), ReadError>
+{
+    let (frame, stream) = read_exact_frame::<FRAME_LEN>(stream, budget)?;
+    let request = UntrustedRequest::decode(&frame).map_err(|_| ReadError::InvalidFrame)?;
+    Ok((request, stream))
+}
+
+pub(crate) fn read_freshness_request(stream: UnixStream, budget: Duration)
+    -> Result<(crate::freshness::FreshnessRequest, UnixStream), ReadError>
+{
+    let (frame, stream) = read_exact_frame::<{crate::freshness::FRESHNESS_FRAME_LEN}>(stream, budget)?;
+    let request = crate::freshness::FreshnessRequest::decode(&frame).map_err(|_| ReadError::InvalidFrame)?;
+    Ok((request, stream))
+}
+
+fn read_exact_frame<const N: usize>(mut stream: UnixStream, budget: Duration)
+    -> Result<([u8; N], UnixStream), ReadError>
 {
     if budget.is_zero() || budget > MAX_BUDGET {
         return Err(ReadError::InvalidBudget);
     }
     let deadline = Instant::now().checked_add(budget).ok_or(ReadError::InvalidBudget)?;
-    let mut frame = [0u8; FRAME_LEN];
+    let mut frame = [0u8; N];
     let mut offset = 0;
     while offset < frame.len() {
         let count = read_before(&mut stream, &mut frame[offset..], deadline)?;
@@ -47,8 +63,7 @@ pub fn read_single_request(mut stream: UnixStream, budget: Duration)
     if read_before(&mut stream, &mut extra, deadline)? != 0 {
         return Err(ReadError::TrailingData);
     }
-    let request = UntrustedRequest::decode(&frame).map_err(|_| ReadError::InvalidFrame)?;
-    Ok((request, stream))
+    Ok((frame, stream))
 }
 
 fn read_before(stream: &mut UnixStream, output: &mut [u8], deadline: Instant)
