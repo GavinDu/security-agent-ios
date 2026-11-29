@@ -170,4 +170,37 @@ final class EnrollmentReceiptFreshnessTests: XCTestCase {
         do { _ = try await next.verifyWire(mixed, readPersistedPin: { self.pin }); XCTFail("mixed transaction") }
         catch { XCTAssertEqual(error as? VerifiedEnrollmentReceiptPolicy.ClaimError, .wrongContext) }
     }
+
+    func testLocalReplyLengthAndOneShotVerification() async throws {
+        for mode in 0..<5 {
+            let next = try session()
+            let good = try response(await next.challenge)
+            let wire = try XCTUnwrap(EnrollmentFreshnessResponseWire(grantBytes: good.grant,
+                grantSignature: good.grantSignature, receiptBytes: good.receipt,
+                receiptSignature: good.receiptSignature).canonicalBytes())
+            let count = UInt32(wire.count)
+            var frame = Data([UInt8(truncatingIfNeeded: count >> 24), UInt8(truncatingIfNeeded: count >> 16),
+                UInt8(truncatingIfNeeded: count >> 8), UInt8(truncatingIfNeeded: count)]) + wire
+            switch mode {
+            case 0:
+                let verified = try await next.verifyLocalReply(frame, readPersistedPin: { self.pin })
+                XCTAssertEqual(verified.serverPublicKey, server)
+            default:
+                switch mode {
+                case 1: frame = Data(frame.dropLast())
+                case 2: frame.append(0)
+                case 3: frame[0] = 255
+                default: frame = Data([0, 0, 0, 0])
+                }
+                do {
+                    _ = try await next.verifyLocalReply(frame, readPersistedPin: {
+                        XCTFail("bad frame reached pin"); return self.pin
+                    })
+                    XCTFail("bad frame accepted")
+                } catch { XCTAssertEqual(error as? EnrollmentReceiptFreshnessSession.Failure, .wrongGrant) }
+            }
+            do { _ = try await next.verifyLocalReply(frame, readPersistedPin: { self.pin }); XCTFail("replay") }
+            catch { XCTAssertEqual(error as? EnrollmentReceiptFreshnessSession.Failure, .spent) }
+        }
+    }
 }

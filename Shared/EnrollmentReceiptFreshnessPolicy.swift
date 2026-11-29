@@ -156,6 +156,25 @@ actor EnrollmentReceiptFreshnessSession {
             readPersistedPin: readPersistedPin)
     }
 
+    /// Local owner reply framing (4-byte big-endian length + exact payload).
+    /// Transport must enforce the bound before allocation, collect complete
+    /// bytes and require EOF under one deadline; this parser is not I/O.
+    /// Invalid prefix/length consumes the attempt just like malformed JSON.
+    func verifyLocalReply(_ frame: Data, readPersistedPin: () throws -> Data)
+        throws -> VerifiedEnrollmentReceiptPolicy.Verified {
+        try consume()
+        guard (5...(EnrollmentFreshnessResponseWire.maxBytes + 4)).contains(frame.count)
+              else { throw Failure.wrongGrant }
+        let count = frame.prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        guard count > 0, count <= UInt32(EnrollmentFreshnessResponseWire.maxBytes),
+              Int(count) == frame.count - 4,
+              let wire = EnrollmentFreshnessResponseWire.parse(Data(frame.dropFirst(4)))
+              else { throw Failure.wrongGrant }
+        return try verifyConsumed(grantBytes: wire.grantBytes, grantSignature: wire.grantSignature,
+            receiptBytes: wire.receiptBytes, receiptSignature: wire.receiptSignature,
+            readPersistedPin: readPersistedPin)
+    }
+
     private func consume() throws {
         guard !spent else { throw Failure.spent }
         spent = true

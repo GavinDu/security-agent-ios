@@ -79,7 +79,50 @@ struct Active {
 enum State {
     Idle,
     Active(Box<Active>),
+    Freshness(Box<FreshnessActive>),
     Quarantined,
+}
+
+/// Trusted adapter must supply the complete latest committed enrollment
+/// readback and both authoritative public rosters under the exclusive fence.
+/// These are structural checks, not proof of durable storage or provenance.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FreshnessReadback {
+    pub prior: PublicRoster,
+    pub current: PublicRoster,
+    pub request_id: Id,
+    pub transaction: Id,
+    pub slot: u8,
+    pub pending: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreshnessLease {
+    generation: Id,
+    serial: u64,
+}
+
+/// Connection-bound reply handle; cannot expose the raw socket or be cloned.
+/// Dropping it without finishing leaves the gate occupied: the trusted
+/// adapter must quarantine on an ambiguous final observation.
+#[cfg(unix)]
+pub struct FreshnessReply {
+    lease: FreshnessLease,
+    stream: std::os::unix::net::UnixStream,
+    expires: std::time::Instant,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FreshnessReplyError {
+    Gate(GateError),
+    Transport(crate::stream::WriteError),
+}
+
+struct FreshnessActive {
+    lease: FreshnessLease,
+    evidence: FreshnessReadback,
+    expires: std::time::Instant,
 }
 
 /// One instance per verified daemon generation. An exclusive mutable borrow
@@ -109,7 +152,7 @@ impl OwnerGate {
         match self.state {
             State::Idle => {},
             State::Quarantined => return Err(GateError::Quarantined),
-            State::Active(_) => return Err(GateError::Busy),
+            State::Active(_) | State::Freshness(_) => return Err(GateError::Busy),
         }
         if request.generation() != self.generation ||
             self.last_settled.as_ref().is_some_and(|last| last != &before) {
@@ -144,6 +187,97 @@ impl OwnerGate {
         let (request, stream) = authorized.into_parts().ok_or(GateError::InvalidPlan)?;
         let (lease, plan) = self.acquire(request, before)?;
         Ok((lease, plan, stream))
+    }
+
+    /// Read-only acquisition shares the mutation gate, but returns no
+    /// mutation plan or dispatch handle. The adapter must hold the actual
+    /// process fence and supply genuine latest-receipt journal readbacks.
+    #[cfg(unix)]
+    pub fn acquire_freshness(&mut self, authorized: crate::local_auth::AuthorizedFreshness,
+        evidence: FreshnessReadback)
+        -> Result<(FreshnessLease, crate::freshness::FreshnessRequest, FreshnessReply), GateError>
+    {
+        let (request, stream, expires) = authorized.into_parts().ok_or(GateError::InvalidPlan)?;
+        let lease = self.acquire_freshness_inner(request, evidence, expires)?;
+        Ok((lease, request, FreshnessReply { lease, stream, expires }))
+    }
+
+    fn acquire_freshness_inner(&mut self, request: crate::freshness::FreshnessRequest,
+        evidence: FreshnessReadback, expires: std::time::Instant)
+        -> Result<FreshnessLease, GateError>
+    {
+        match self.state {
+            State::Idle => {},
+            State::Quarantined => return Err(GateError::Quarantined),
+            State::Active(_) | State::Freshness(_) => return Err(GateError::Busy),
+        }
+        let original = request.original();
+        if std::time::Instant::now() >= expires || evidence.pending ||
+            original.generation() != self.generation ||
+            evidence.request_id != original.request_id() || !nonzero(&evidence.transaction) ||
+            self.last_settled.as_ref().is_some_and(|last| last != &evidence.current) {
+            return Err(GateError::InvalidEvidence);
+        }
+        let PeerDelta::Enroll(peer) = evidence.prior.propose(original)
+            .map_err(|_| GateError::InvalidEvidence)? else { return Err(GateError::InvalidEvidence); };
+        let mut expected = evidence.prior.clone();
+        expected.peers.push(peer);
+        expected.peers.sort_by_key(|p| p.slot());
+        expected.revision = expected.revision.checked_add(1).ok_or(GateError::InvalidEvidence)?;
+        if peer.slot() != evidence.slot || expected != evidence.current {
+            return Err(GateError::InvalidEvidence);
+        }
+        self.serial = self.serial.checked_add(1).ok_or(GateError::Exhausted)?;
+        let lease = FreshnessLease { generation: self.generation, serial: self.serial };
+        self.state = State::Freshness(Box::new(FreshnessActive { lease, evidence, expires }));
+        Ok(lease)
+    }
+
+    /// Final exact readback before release; drift quarantines. Expiry with
+    /// unchanged evidence releases containment but must discard the reply.
+    /// This method alone does not deliver a response or prove a signature.
+    pub fn finish_freshness(&mut self, lease: FreshnessLease, evidence: FreshnessReadback)
+        -> Result<(), GateError>
+    {
+        let active = match &self.state {
+            State::Freshness(active) if active.lease == lease => active,
+            State::Quarantined => return Err(GateError::Quarantined),
+            _ => return Err(GateError::WrongLease),
+        };
+        if active.evidence != evidence {
+            self.state = State::Quarantined;
+            return Err(GateError::InvalidEvidence);
+        }
+        let expired = std::time::Instant::now() >= active.expires;
+        self.last_settled = Some(evidence.current);
+        self.state = State::Idle;
+        if expired { Err(GateError::InvalidEvidence) } else { Ok(()) }
+    }
+
+    /// Finish the exact lease before emitting a single bounded response on
+    /// its original authorized connection. The mutable gate stays borrowed
+    /// through the write. Trusted adapter must retain real cross-process
+    /// exclusion and pass only the verified public signed response bytes.
+    /// Partial I/O is not success; receiver must require exact length + EOF.
+    #[cfg(unix)]
+    pub fn finish_freshness_and_reply(&mut self, reply: FreshnessReply,
+        evidence: FreshnessReadback, signed_public_response: &[u8])
+        -> Result<(), FreshnessReplyError>
+    {
+        self.finish_freshness(reply.lease, evidence).map_err(FreshnessReplyError::Gate)?;
+        crate::stream::write_freshness_response(reply.stream, signed_public_response, reply.expires)
+            .map_err(FreshnessReplyError::Transport)
+    }
+
+    /// Uncertain final readback cannot release the read-only lease.
+    pub fn quarantine_freshness(&mut self, lease: FreshnessLease) -> Result<(), GateError> {
+        match &self.state {
+            State::Freshness(active) if active.lease == lease => {},
+            State::Quarantined => return Err(GateError::Quarantined),
+            _ => return Err(GateError::WrongLease),
+        }
+        self.state = State::Quarantined;
+        Ok(())
     }
 
     fn active(&mut self, lease: Lease) -> Result<&mut Active, GateError> {
@@ -424,5 +558,115 @@ mod tests {
         assert_eq!(gate.prepared(lease, PreparedReadback { transaction: [4; 16], plan }),
             Err(GateError::InvalidEvidence));
         assert!(matches!(gate.acquire(request(), before()), Err(GateError::Quarantined)));
+    }
+}
+
+#[cfg(test)]
+mod freshness_tests {
+    use super::*;
+    use crate::{freshness, Peer};
+    use std::time::{Duration, Instant};
+
+    fn fixture() -> (freshness::FreshnessRequest, FreshnessReadback) {
+        let request = freshness::FreshnessRequest::decode(&freshness::frame()).unwrap();
+        let prior = PublicRoster::new([42; 32], [2; 16], [3; 16], 7,
+            vec![Peer::new([8; 32], 2).unwrap()]).unwrap();
+        let current = PublicRoster::new([42; 32], [2; 16], [3; 16], 8,
+            vec![Peer::new([8; 32], 2).unwrap(), Peer::new([9; 32], 3).unwrap()]).unwrap();
+        (request, FreshnessReadback { prior, current, request_id: [1; 16],
+            transaction: [4; 16], slot: 3, pending: false })
+    }
+    fn expiry() -> Instant { Instant::now() + Duration::from_secs(10) }
+
+    #[test]
+    fn freshness_excludes_mutation_and_other_freshness_until_exact_finish() {
+        let (request, evidence) = fixture();
+        let mut gate = OwnerGate::new([2; 16]).unwrap();
+        let lease = gate.acquire_freshness_inner(request, evidence.clone(), expiry()).unwrap();
+        assert!(matches!(gate.acquire(*request.original(), evidence.prior.clone()), Err(GateError::Busy)));
+        assert!(matches!(gate.acquire_freshness_inner(request, evidence.clone(), expiry()), Err(GateError::Busy)));
+        gate.finish_freshness(lease, evidence.clone()).unwrap();
+        assert!(matches!(gate.finish_freshness(lease, evidence.clone()), Err(GateError::WrongLease)));
+        let next = gate.acquire_freshness_inner(request, evidence.clone(), expiry()).unwrap();
+        assert_ne!(next, lease);
+        gate.finish_freshness(next, evidence).unwrap();
+    }
+
+    #[test]
+    fn pending_wrong_receipt_and_stale_roster_refused() {
+        let (request, evidence) = fixture();
+        let mut gate = OwnerGate::new([2; 16]).unwrap();
+        for mode in 0..6 {
+            let mut bad = evidence.clone();
+            match mode {
+                0 => bad.pending = true,
+                1 => bad.request_id = [7; 16],
+                2 => bad.transaction = [0; 16],
+                3 => bad.slot = 4,
+                4 => bad.current.revision += 1,
+                _ => bad.current.peers.pop().map(|_| ()).unwrap(),
+            }
+            assert!(matches!(gate.acquire_freshness_inner(request, bad, expiry()), Err(GateError::InvalidEvidence)));
+        }
+        assert!(matches!(gate.acquire_freshness_inner(request, evidence, Instant::now()), Err(GateError::InvalidEvidence)));
+    }
+
+    #[test]
+    fn drift_or_ambiguous_readback_quarantines_both_operations() {
+        let (request, evidence) = fixture();
+        for drift in [true, false] {
+            let mut gate = OwnerGate::new([2; 16]).unwrap();
+            let lease = gate.acquire_freshness_inner(request, evidence.clone(), expiry()).unwrap();
+            if drift {
+                let mut bad = evidence.clone();
+                bad.current.revision += 1;
+                assert_eq!(gate.finish_freshness(lease, bad), Err(GateError::InvalidEvidence));
+            } else { gate.quarantine_freshness(lease).unwrap(); }
+            assert!(matches!(gate.acquire_freshness_inner(request, evidence.clone(), expiry()), Err(GateError::Quarantined)));
+            assert!(matches!(gate.acquire(*request.original(), evidence.prior.clone()), Err(GateError::Quarantined)));
+        }
+    }
+
+    #[test]
+    fn mutation_excludes_freshness_and_expired_finish_discards_response() {
+        let (request, evidence) = fixture();
+        let mut gate = OwnerGate::new([2; 16]).unwrap();
+        let (mutation, _) = gate.acquire(*request.original(), evidence.prior.clone()).unwrap();
+        assert!(matches!(gate.acquire_freshness_inner(request, evidence.clone(), expiry()), Err(GateError::Busy)));
+        gate.release(mutation).unwrap();
+        let lease = gate.acquire_freshness_inner(request, evidence.clone(), expiry()).unwrap();
+        if let State::Freshness(active) = &mut gate.state { active.expires = Instant::now(); }
+        assert_eq!(gate.finish_freshness(lease, evidence.clone()), Err(GateError::InvalidEvidence));
+        let next = gate.acquire_freshness_inner(request, evidence.clone(), expiry()).unwrap();
+        gate.finish_freshness(next, evidence).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reply_only_after_exact_finish_on_bound_connection() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+        let (request, evidence) = fixture();
+        for drift in [false, true] {
+            let mut gate = OwnerGate::new([2; 16]).unwrap();
+            let expires = expiry();
+            let lease = gate.acquire_freshness_inner(request, evidence.clone(), expires).unwrap();
+            let (socket, mut client) = UnixStream::pair().unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let reply = FreshnessReply { lease, stream: socket, expires };
+            let mut final_evidence = evidence.clone();
+            if drift { final_evidence.slot = 4; }
+            let result = gate.finish_freshness_and_reply(reply, final_evidence, b"public response");
+            let mut bytes = Vec::new();
+            client.read_to_end(&mut bytes).unwrap();
+            if drift {
+                assert_eq!(result, Err(FreshnessReplyError::Gate(GateError::InvalidEvidence)));
+                assert!(bytes.is_empty());
+            } else {
+                assert_eq!(result, Ok(()));
+                assert_eq!(&bytes[..4], &15u32.to_be_bytes());
+                assert_eq!(&bytes[4..], b"public response");
+            }
+        }
     }
 }
