@@ -106,6 +106,11 @@ pub fn read_freshness_response(mut stream: UnixStream, budget: Duration)
         return Err(ReadError::InvalidBudget);
     }
     let deadline = Instant::now().checked_add(budget).ok_or(ReadError::InvalidBudget)?;
+    // This reader consumes the descriptor. Use nonblocking reads rather
+    // than changing SO_RCVTIMEO between prefix/payload/EOF, including
+    // after the peer has shut down or closed (Darwin/Linux differ).
+    // The caller must not retain descriptor aliases. Never use on MainActor.
+    stream.set_nonblocking(true).map_err(|_| ReadError::Io)?;
     let mut prefix = [0u8; 4];
     read_all_before(&mut stream, &mut prefix, deadline)?;
     let length = u32::from_be_bytes(prefix) as usize;
@@ -115,7 +120,7 @@ pub fn read_freshness_response(mut stream: UnixStream, budget: Duration)
     let mut payload = vec![0u8; length];
     read_all_before(&mut stream, &mut payload, deadline)?;
     let mut extra = [0u8; 1];
-    if read_before(&mut stream, &mut extra, deadline)? != 0 {
+    if read_response_before(&mut stream, &mut extra, deadline)? != 0 {
         return Err(ReadError::TrailingData);
     }
     Ok(payload)
@@ -125,13 +130,39 @@ fn read_all_before(stream: &mut UnixStream, mut output: &mut [u8], deadline: Ins
     -> Result<(), ReadError>
 {
     while !output.is_empty() {
-        let count = read_before(stream, output, deadline)?;
+        let count = read_response_before(stream, output, deadline)?;
         if count == 0 { return Err(ReadError::Truncated); }
         output = &mut output[count..];
     }
     Ok(())
 }
 
+
+// A single absolute budget is checked before and after each nonblocking
+// read. A bounded pause only on WouldBlock avoids busy-spinning; it never
+// renews the deadline or retries a failed transaction. Other I/O errors,
+// including connection reset, must not be interpreted as orderly EOF.
+fn read_response_before(stream: &mut UnixStream, output: &mut [u8], deadline: Instant)
+    -> Result<usize, ReadError>
+{
+    loop {
+        if Instant::now() >= deadline { return Err(ReadError::Deadline); }
+        match stream.read(output) {
+            Ok(count) => {
+                if Instant::now() >= deadline { return Err(ReadError::Deadline); }
+                return Ok(count);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let left = deadline.checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero()).ok_or(ReadError::Deadline)?;
+                std::thread::sleep(left.min(Duration::from_millis(1)));
+            }
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => return Err(ReadError::Deadline),
+            Err(_) => return Err(ReadError::Io),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteError { InvalidLength, Deadline, Io }
@@ -293,15 +324,29 @@ mod tests {
     #[test]
     fn response_reader_interoperates_with_writer_at_size_bound() {
         for length in [1, MAX_FRESHNESS_RESPONSE] {
-            let (writer, reader) = UnixStream::pair().unwrap();
+            let (writer, mut reader) = UnixStream::pair().unwrap();
             let expected = vec![42; length];
             let payload = expected.clone();
+            // Mirror the actual request/response contract, not a bare
+            // socket with an open client write half.
+            reader.write_all(&crate::freshness::frame()).unwrap();
+            reader.shutdown(Shutdown::Write).unwrap();
             let send = thread::spawn(move || {
+                let (_, writer) = read_freshness_request(writer, Duration::from_secs(2)).unwrap();
                 write_freshness_response(writer, &payload, Instant::now() + Duration::from_secs(2)).unwrap();
             });
-            assert_eq!(read_freshness_response(reader, Duration::from_secs(2)), Ok(expected));
+            let result = read_freshness_response(reader, Duration::from_secs(2));
             send.join().unwrap();
+            assert_eq!(result, Ok(expected));
         }
+    }
+
+    #[test]
+    fn response_reader_accepts_complete_buffer_after_writer_closed() {
+        let (writer, reader) = UnixStream::pair().unwrap();
+        reader.shutdown(Shutdown::Write).unwrap();
+        write_freshness_response(writer, b"ok", Instant::now() + Duration::from_secs(2)).unwrap();
+        assert_eq!(read_freshness_response(reader, Duration::from_secs(2)), Ok(b"ok".to_vec()));
     }
 
     #[test]
