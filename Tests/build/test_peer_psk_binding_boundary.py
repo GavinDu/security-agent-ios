@@ -38,3 +38,15 @@ class PeerPSKBindingBoundaryTests(unittest.TestCase):
             self.assertNotIn("stageInitialPreSharedKey(", path.read_text())
         select = keychain.split("static func boundPreSharedKey(", 1)[1].split("static func stageInitialPreSharedKey(", 1)[0]
         self.assertNotIn("read(pskStageAccount)", select)
+        self.assertEqual(select.count("pskStageExists()"), 2)
+        self.assertIn("pendingStagePresent: pendingStage", select)
+        presence = keychain.split("private static func pskStageExists()", 1)[1].split("static func boundPreSharedKey(", 1)[0]
+        self.assertIn("kSecReturnData as String] = false", presence)
+        self.assertIn("SecItemCopyMatching(q as CFDictionary, nil)", presence)
+        recovery = keychain.split("static func recoverInitialPreSharedKey(", 1)[1].split("private static func verifyInitialPSKLocalState(", 1)[0]
+        self.assertIn("PeerPSKBindingPolicy.recoverInitial(", recovery)
+        self.assertIn("read(pskStageAccount)", recovery)
+        for token in ("SecItemAdd(", "SecItemUpdate(", "SecItemDelete("):
+            self.assertNotIn(token, recovery)
+        for path in (ROOT / "ios").rglob("*.swift"):
+            self.assertNotIn("recoverInitialPreSharedKey(", path.read_text())
