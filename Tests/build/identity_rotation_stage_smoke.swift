@@ -24,12 +24,28 @@ struct IdentityRotationStageSmoke {
             preconditionFailure("different transaction adopted")
         } catch IdentityRotationStagePolicy.StageError.conflict {}
         let recovered = try IdentityRotationStagePolicy.recover(binding: binding,
+            expectedCandidatePublicKey: first.candidatePublicKey,
             readActivePublicKey: { key(3) }, readStage: { stored }, derivePublicKey: derive)
         precondition(recovered == first && inserts == 1)
         do {
             _ = try IdentityRotationStagePolicy.recover(binding: binding,
+                expectedCandidatePublicKey: first.candidatePublicKey,
                 readActivePublicKey: { key(3) }, readStage: { nil }, derivePublicKey: derive)
             preconditionFailure("missing recovery accepted")
+        } catch IdentityRotationStagePolicy.StageError.missingWinner {}
+        do {
+            _ = try IdentityRotationStagePolicy.recover(binding: binding,
+                expectedCandidatePublicKey: key(11), readActivePublicKey: { key(3) },
+                readStage: { stored }, derivePublicKey: derive)
+            preconditionFailure("different intended candidate accepted")
+        } catch IdentityRotationStagePolicy.StageError.candidateChanged {}
+        var recoveryReads = 0
+        do {
+            _ = try IdentityRotationStagePolicy.recover(binding: binding,
+                expectedCandidatePublicKey: first.candidatePublicKey, readActivePublicKey: { key(3) },
+                readStage: { recoveryReads += 1; return recoveryReads == 1 ? stored : nil },
+                derivePublicKey: derive)
+            preconditionFailure("disappearing stage accepted")
         } catch IdentityRotationStagePolicy.StageError.missingWinner {}
         let zero = IdentityRotationStagePolicy.Binding(
             transactionID: UUID(uuidString: "00000000-0000-0000-0000-000000000000")!,
