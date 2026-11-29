@@ -162,6 +162,45 @@ import Foundation
             preconditionFailure("invalid grant signature accepted")
         } catch MacFreshnessJournalSignerAdapter.Failure.invalidSignature {}
 
+        #if OWNER_FFI_SMOKE
+        // The linked Rust harness uses a real Darwin socketpair and exact
+        // fixture approval. A new client session consumes only socket bytes.
+        let ffiSession = try EnrollmentReceiptFreshnessSession(requestID: request, serverPublicKey: server,
+            clientPublicKey: client, independentlyPinnedSigner: pin)
+        let ffiChallenge = await ffiSession.challenge
+        let ffiFrame = MacPeerOwnerRequestFrame.encodeFreshness(requestID: request,
+            daemonGeneration: lease.daemonGeneration, rosterEpoch: prior.epoch,
+            expectedRevision: prior.revision, serverPublicKey: server, clientPublicKey: client,
+            nonce: ffiChallenge.nonce)!
+        let ffiAdapter = MacFreshnessJournalSignerAdapter(journal: journal, lease: lease,
+            challenge: ffiChallenge, expectedSigner: pin, authorizedFrame: ffiFrame,
+            deadline: ContinuousClock().now.advanced(by: .seconds(5)),
+            capture: { .init(lease: lease, transactionID: nil,
+                inventory: inventory(server, plan.after)) },
+            readSigner: { pin }, sign: { eligible, expected in
+                try MacEnrollmentSignerPolicy.signFresh(eligible, expectedSigner: expected, readRecord: { record })
+            })
+        let ffiWire = try runOwnerFFISmoke(adapter: ffiAdapter)
+        let ffiVerified = try await ffiSession.verifyWire(ffiWire, readPersistedPin: { pin })
+        precondition(ffiVerified.requestID == request)
+        // Rejected capture must not yield any public bytes to the client.
+        var refusalCaptures = 0
+        let refusedAdapter = MacFreshnessJournalSignerAdapter(journal: journal, lease: lease,
+            challenge: ffiChallenge, expectedSigner: pin, authorizedFrame: ffiFrame,
+            deadline: ContinuousClock().now.advanced(by: .seconds(5)),
+            capture: {
+                refusalCaptures += 1
+                return .init(lease: lease, transactionID: nil, inventory: inventory(server, []))
+            },
+            readSigner: { pin }, sign: { _, _ in preconditionFailure("invalid inventory signed") })
+        do {
+            _ = try runOwnerFFISmoke(adapter: refusedAdapter)
+            preconditionFailure("invalid inventory delivered")
+        } catch OwnerFFISmokeError.refused {}
+        precondition(refusalCaptures == 1, "refusal must reach actual Swift inventory callback")
+        print("Linked Rust owner / Swift CryptoKit / journal socket smoke passed")
+        #endif
+
         let current = await coordinator.snapshot()
         let revoke = await coordinator.prepare(.revoke(plan.after[0]), expected: current,
             readback: inventory(server, plan.after), terminalWriteFenced: true)!
