@@ -47,6 +47,51 @@ struct IdentityRotationStageSmoke {
                 derivePublicKey: derive)
             preconditionFailure("disappearing stage accepted")
         } catch IdentityRotationStagePolicy.StageError.missingWinner {}
+        // Public intent persists the exact stage winner, roster version and
+        // old slot before any remote dispatch. No secret bytes in the record.
+        let roster = IdentityRotationIntentPolicy.RosterBinding(epoch: UUID(), revision: 7, oldSlot: 2)
+        let intent = IdentityRotationIntentPolicy.Intent(binding: binding, roster: roster,
+            candidatePublicKey: first.candidatePublicKey)
+        var durable: Data?
+        var intentInserts = 0
+        func exactStage(_ candidate: String) throws -> IdentityRotationStagePolicy.Receipt {
+            try IdentityRotationStagePolicy.recover(binding: binding, expectedCandidatePublicKey: candidate,
+                readActivePublicKey: { key(3) }, readStage: { stored }, derivePublicKey: derive)
+        }
+        func persist(_ value: IdentityRotationIntentPolicy.Intent) throws -> IdentityRotationIntentPolicy.Intent {
+            try IdentityRotationIntentPolicy.persist(value, readIntent: { durable }, recoverStage: exactStage,
+                insertIfAbsent: { intentInserts += 1; durable = $0; return .inserted })
+        }
+        let saved = try persist(intent)
+        let retried = try persist(intent)
+        precondition(saved == intent && retried == intent && intentInserts == 1)
+        let restarted = try IdentityRotationIntentPolicy.recover(binding: binding, roster: roster,
+            readIntent: { durable }, recoverStage: exactStage)
+        precondition(restarted == intent && intentInserts == 1)
+        let publicRecord = String(decoding: durable!, as: UTF8.self)
+        precondition(!publicRecord.contains("PrivateKey") && !publicRecord.contains("candidatePrivateKey"))
+        let otherRoster = IdentityRotationIntentPolicy.RosterBinding(epoch: roster.epoch, revision: 8, oldSlot: 2)
+        do {
+            _ = try IdentityRotationIntentPolicy.recover(binding: binding, roster: otherRoster,
+                readIntent: { durable }, recoverStage: exactStage)
+            preconditionFailure("stale roster accepted")
+        } catch IdentityRotationIntentPolicy.Failure.conflict {}
+        do {
+            _ = try persist(.init(binding: binding, roster: roster, candidatePublicKey: key(11)))
+            preconditionFailure("substituted intended candidate accepted")
+        } catch IdentityRotationIntentPolicy.Failure.conflict {}
+        var intentReads = 0
+        do {
+            _ = try IdentityRotationIntentPolicy.recover(binding: binding, roster: roster,
+                readIntent: { intentReads += 1; return intentReads == 1 ? durable : nil }, recoverStage: exactStage)
+            preconditionFailure("vanishing intent accepted")
+        } catch IdentityRotationIntentPolicy.Failure.missingIntent {}
+        do {
+            _ = try IdentityRotationIntentPolicy.recover(binding: binding, roster: roster,
+                readIntent: { durable }, recoverStage: { _ in .init(binding: binding, candidatePublicKey: key(11)) })
+            preconditionFailure("different staged candidate accepted")
+        } catch IdentityRotationIntentPolicy.Failure.candidateMismatch {}
+        precondition(intentInserts == 1)
         let zero = IdentityRotationStagePolicy.Binding(
             transactionID: UUID(uuidString: "00000000-0000-0000-0000-000000000000")!,
             serverPublicKey: key(42), activePublicKey: key(3))

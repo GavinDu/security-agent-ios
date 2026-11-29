@@ -50,3 +50,21 @@ is not proof of handshake or remote enrollment. The future owner must persist
 intent and exact peer/slot evidence under exclusive ownership, bind candidate
 handshake evidence to this intent, and prove durable cutover before revoking
 the old peer. Lost-device revocation remains separately authenticated.
+
+## Durable pre-dispatch intent (local only)
+
+The separate insert-only device-only Keychain intent account records the exact
+transaction, old/server/candidate public keys, trusted roster epoch/revision
+and old slot. It contains no private bytes and cannot dispatch or activate.
+Recovery requires the owner's independently trusted binding and roster, reads
+back the exact canonical intent and verifies the exact staged candidate.
+Conflicting winners, disappearance, malformed records and observed drift fail
+closed. A present intent blocks pre-intent staging retry and initial PSK
+staging. The record is never automatically replaced or deleted.
+
+This is not proof of remote authorization, a durable dispatch phase, or
+atomic exclusion. The future authenticated owner must persist/verify the
+intent before dispatch, separately record the exact dispatch and handshake
+outcome, fence app/extension/daemon writers and old sessions, and recover
+ambiguous cross-store transactions without revoking the old peer. No live
+caller or activation is added. Signed Keychain acceptance remains #263.
