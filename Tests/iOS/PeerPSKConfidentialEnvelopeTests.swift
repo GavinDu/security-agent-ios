@@ -1,0 +1,88 @@
+import CryptoKit
+import Foundation
+import XCTest
+@testable import AgentApp
+
+final class PeerPSKConfidentialEnvelopeTests: XCTestCase {
+    private func context() -> PeerPSKConfidentialEnvelope.Context {
+        .init(serverPublicKey: Data(repeating: 42, count: 32).base64EncodedString(),
+              requirement: .init(transactionID: UUID(), clientPublicKey: Data(repeating: 7, count: 32).base64EncodedString()),
+              challenge: Data(repeating: 9, count: 32))
+    }
+
+    func testExactEnvelopeStagesOnceAndRejectsReplay() async throws {
+        let c = context()
+        let exporter = SymmetricKey(size: .bits256)
+        let issuer = try PeerPSKConfidentialEnvelope(role: .issuer, context: c, authenticatedExporter: exporter)
+        let recipient = try PeerPSKConfidentialEnvelope(role: .recipient, context: c, authenticatedExporter: exporter)
+        let secret = Data(repeating: 8, count: 32)
+        let wire = try await issuer.seal(secret)
+        XCTAssertEqual(wire.count, 60)
+        XCTAssertNotEqual(wire, secret)
+        let receipt = try await recipient.openAndStage(wire) { server, requirement, plaintext in
+            XCTAssertEqual(plaintext, secret)
+            XCTAssertEqual(server, c.serverPublicKey)
+            XCTAssertEqual(requirement, c.requirement)
+            return .init(serverPublicKey: server, requirement: requirement)
+        }
+        XCTAssertEqual(receipt.requirement, c.requirement)
+        do {
+            _ = try await recipient.openAndStage(wire) { _, _, _ in XCTFail("replay staged"); throw CancellationError() }
+            XCTFail("replay accepted")
+        } catch PeerPSKConfidentialEnvelope.Failure.spent {}
+        do { _ = try await issuer.seal(secret); XCTFail("issuer reused") }
+        catch PeerPSKConfidentialEnvelope.Failure.spent {}
+    }
+
+    func testTamperingWrongContextAndWrongExporterConsumeBeforeStaging() async throws {
+        let c = context()
+        let exporter = SymmetricKey(size: .bits256)
+        let issuer = try PeerPSKConfidentialEnvelope(role: .issuer, context: c, authenticatedExporter: exporter)
+        let wire = try await issuer.seal(Data(repeating: 8, count: 32))
+        let contexts: [PeerPSKConfidentialEnvelope.Context] = [
+            .init(serverPublicKey: Data(repeating: 43, count: 32).base64EncodedString(), requirement: c.requirement, challenge: c.challenge),
+            .init(serverPublicKey: c.serverPublicKey, requirement: .init(transactionID: UUID(), clientPublicKey: c.requirement.clientPublicKey), challenge: c.challenge),
+            .init(serverPublicKey: c.serverPublicKey, requirement: .init(transactionID: c.requirement.transactionID, clientPublicKey: Data(repeating: 6, count: 32).base64EncodedString()), challenge: c.challenge),
+            .init(serverPublicKey: c.serverPublicKey, requirement: c.requirement, challenge: Data(repeating: 10, count: 32))
+        ]
+        for altered in contexts {
+            let receiver = try PeerPSKConfidentialEnvelope(role: .recipient, context: altered, authenticatedExporter: exporter)
+            do { _ = try await receiver.openAndStage(wire) { _, _, _ in XCTFail("wrong context staged"); throw CancellationError() }; XCTFail("accepted") }
+            catch PeerPSKConfidentialEnvelope.Failure.invalidEnvelope {}
+        }
+        let wrong = try PeerPSKConfidentialEnvelope(role: .recipient, context: c, authenticatedExporter: SymmetricKey(size: .bits256))
+        do { _ = try await wrong.openAndStage(wire) { _, _, _ in XCTFail("wrong exporter staged"); throw CancellationError() }; XCTFail("accepted") }
+        catch PeerPSKConfidentialEnvelope.Failure.invalidEnvelope {}
+        for index in wire.indices {
+            var damaged = wire
+            damaged[index] ^= 1
+            let receiver = try PeerPSKConfidentialEnvelope(role: .recipient, context: c, authenticatedExporter: exporter)
+            do { _ = try await receiver.openAndStage(damaged) { _, _, _ in XCTFail("tamper staged"); throw CancellationError() }; XCTFail("accepted") }
+            catch PeerPSKConfidentialEnvelope.Failure.invalidEnvelope {}
+            do { _ = try await receiver.openAndStage(wire) { _, _, _ in XCTFail("retry staged"); throw CancellationError() }; XCTFail("accepted") }
+            catch PeerPSKConfidentialEnvelope.Failure.spent {}
+        }
+        for bad in [Data(), Data(wire.dropLast()), wire + Data([0])] {
+            let receiver = try PeerPSKConfidentialEnvelope(role: .recipient, context: c, authenticatedExporter: exporter)
+            do { _ = try await receiver.openAndStage(bad) { _, _, _ in XCTFail("bad length staged"); throw CancellationError() }; XCTFail("accepted") }
+            catch PeerPSKConfidentialEnvelope.Failure.invalidEnvelope {}
+        }
+    }
+
+    func testRoleAndStorageFailureAreTerminal() async throws {
+        let c = context()
+        let exporter = SymmetricKey(size: .bits256)
+        let sender = try PeerPSKConfidentialEnvelope(role: .issuer, context: c, authenticatedExporter: exporter)
+        let wire = try await sender.seal(Data(repeating: 8, count: 32))
+        let receiver = try PeerPSKConfidentialEnvelope(role: .recipient, context: c, authenticatedExporter: exporter)
+        do { _ = try await receiver.openAndStage(wire) { _, _, _ in throw CancellationError() }; XCTFail("accepted") }
+        catch is CancellationError {}
+        do { _ = try await receiver.openAndStage(wire) { _, _, _ in XCTFail("storage retry"); throw CancellationError() }; XCTFail("accepted") }
+        catch PeerPSKConfidentialEnvelope.Failure.spent {}
+        let wrong = try PeerPSKConfidentialEnvelope(role: .recipient, context: c, authenticatedExporter: exporter)
+        do { _ = try await wrong.seal(Data(repeating: 8, count: 32)); XCTFail("wrong role") }
+        catch PeerPSKConfidentialEnvelope.Failure.wrongRole {}
+        do { _ = try await wrong.openAndStage(wire) { _, _, _ in XCTFail("wrong role retry"); throw CancellationError() }; XCTFail("accepted") }
+        catch PeerPSKConfidentialEnvelope.Failure.spent {}
+    }
+}
