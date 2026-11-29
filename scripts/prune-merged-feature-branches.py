@@ -38,6 +38,7 @@ CANDIDATES = (
     ("feature/fenced-peer-mutation-executor", 236),
     ("feature/rotation-stage-recovery", 235),
     ("feature/rotation-exact-candidate-recovery", 262),
+    ("feature/rotation-durable-intent", 267),
     ("fix/verified-ancestry-branch-prune", 234),
     ("feature/psk-secret-staging", 232),
     ("feature/mutual-pairing-confirmation", 231),
