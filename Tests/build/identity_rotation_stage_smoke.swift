@@ -92,6 +92,17 @@ struct IdentityRotationStageSmoke {
             preconditionFailure("different staged candidate accepted")
         } catch IdentityRotationIntentPolicy.Failure.candidateMismatch {}
         precondition(intentInserts == 1)
+        for stagePresent in [false, true] {
+            for intentPresent in [false, true] {
+                do {
+                    try IdentityRotationIntentPolicy.requireClearForStartup(stageExists: { stagePresent },
+                        intentExists: { intentPresent })
+                    precondition(!stagePresent && !intentPresent)
+                } catch IdentityRotationIntentPolicy.StartupFailure.pendingRotation {
+                    precondition(stagePresent || intentPresent)
+                }
+            }
+        }
         let zero = IdentityRotationStagePolicy.Binding(
             transactionID: UUID(uuidString: "00000000-0000-0000-0000-000000000000")!,
             serverPublicKey: key(42), activePublicKey: key(3))

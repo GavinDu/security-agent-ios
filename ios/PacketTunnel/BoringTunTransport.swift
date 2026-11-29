@@ -45,6 +45,7 @@ final class BoringTunTransport {
             self.armStartupDeadline(epoch: epoch)
             do {
                 let validated = try profile.validated()
+                try SharedKeychain.requireCredentialStartupClear()
                 // Enforce inside the extension, including already-persisted
                 // full profiles; never install unproven 0/0 and ::/0 routes.
                 guard TunnelRouteSafetyPolicy.permitsStart(validated.routeMode) else {
@@ -122,11 +123,13 @@ final class BoringTunTransport {
             ) else {
                 throw AgentConfigurationError.unsafeUnderlayEndpoint
             }
+            try SharedKeychain.requireCredentialStartupClear()
             let secret = try SharedKeychain.existingIdentity()
             let psk = try SharedKeychain.boundPreSharedKey(
                 serverPublicKey: profile.publicKey, clientPrivateKey: secret,
                 requirement: profile.requiredPSK
             )
+            try SharedKeychain.requireCredentialStartupClear()
             codec = try BoringTunCodec(
                 privateKey: secret, serverKey: profile.publicKey, presharedKey: psk
             )
@@ -152,6 +155,12 @@ final class BoringTunTransport {
                     guard SharedPreferenceWriteJournal.current.state == .clear,
                           SharedProfileStore.load() == profile else {
                         self.fail(AgentConfigurationError.preferenceRecoveryRequired)
+                        return
+                    }
+                    do {
+                        try SharedKeychain.requireCredentialStartupClear()
+                    } catch {
+                        self.fail(error)
                         return
                     }
                     self.connect(host: destination, port: port)

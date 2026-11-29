@@ -302,4 +302,30 @@ final class IdentityRotationStagePolicyTests: XCTestCase {
         XCTAssertEqual(stored, original)
     }
 
+
+    func testOrdinaryStartupRejectsAnyRotationRecordOrStoreError() throws {
+        for stagePresent in [false, true] {
+            for intentPresent in [false, true] {
+                if stagePresent || intentPresent {
+                    XCTAssertThrowsError(try IdentityRotationIntentPolicy.requireClearForStartup(
+                        stageExists: { stagePresent }, intentExists: { intentPresent })) {
+                        XCTAssertEqual($0 as? IdentityRotationIntentPolicy.StartupFailure, .pendingRotation)
+                    }
+                } else {
+                    XCTAssertNoThrow(try IdentityRotationIntentPolicy.requireClearForStartup(
+                        stageExists: { false }, intentExists: { false }))
+                }
+            }
+        }
+        struct StoreUnavailable: Error {}
+        XCTAssertThrowsError(try IdentityRotationIntentPolicy.requireClearForStartup(
+            stageExists: { throw StoreUnavailable() }, intentExists: { XCTFail("continued"); return false })) {
+            XCTAssertTrue($0 is StoreUnavailable)
+        }
+        XCTAssertThrowsError(try IdentityRotationIntentPolicy.requireClearForStartup(
+            stageExists: { false }, intentExists: { throw StoreUnavailable() })) {
+            XCTAssertTrue($0 is StoreUnavailable)
+        }
+    }
+
 }

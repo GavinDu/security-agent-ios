@@ -19,6 +19,7 @@ enum SharedKeychain {
         case invalidSecret
         case unboundPreSharedKey
         case pendingPSKProvisioning
+        case pendingIdentityRotation
         case osStatus(OSStatus)
 
         var errorDescription: String? {
@@ -28,6 +29,7 @@ enum SharedKeychain {
             case .invalidSecret: return "Invalid or mismatched WireGuard key stored in Keychain."
             case .unboundPreSharedKey: return "Legacy preshared key is not bound to this peer. Authenticated reprovisioning is required; no automatic no-PSK fallback is permitted."
             case .pendingPSKProvisioning: return "Pending preshared key provisioning requires authenticated recovery before connecting."
+            case .pendingIdentityRotation: return "Pending identity rotation requires authenticated recovery before connecting."
             case .osStatus(let status): return "Keychain error \(status)."
             }
         }
@@ -281,6 +283,34 @@ enum SharedKeychain {
             default: throw KeychainError.osStatus(status)
             }
         })
+    }
+
+    /// Presence-only query for rotation records. Do not return candidate
+    /// private bytes or even decode an intent on the ordinary tunnel path.
+    private static func rotationRecordExists(_ account: String) throws -> Bool {
+        var q = try query(account)
+        q[kSecReturnData as String] = false
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        let status = SecItemCopyMatching(q as CFDictionary, nil)
+        switch status {
+        case errSecSuccess: return true
+        case errSecItemNotFound: return false
+        default: throw KeychainError.osStatus(status)
+        }
+    }
+
+    /// Called before ordinary startup and after asynchronous route setup.
+    /// Presence of either unresolved credential transaction blocks startup.
+    /// This is not atomic with other processes and does not quiesce sessions.
+    static func requireCredentialStartupClear() throws {
+        do {
+            try IdentityRotationIntentPolicy.requireClearForStartup(
+                stageExists: { try rotationRecordExists(rotationStageAccount) },
+                intentExists: { try rotationRecordExists(rotationIntentAccount) })
+        } catch IdentityRotationIntentPolicy.StartupFailure.pendingRotation {
+            throw KeychainError.pendingIdentityRotation
+        }
+        guard try !pskStageExists() else { throw KeychainError.pendingPSKProvisioning }
     }
 
     /// Presence-only query: the transport never receives staged secret bytes.

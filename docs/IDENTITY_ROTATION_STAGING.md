@@ -68,3 +68,18 @@ intent before dispatch, separately record the exact dispatch and handshake
 outcome, fence app/extension/daemon writers and old sessions, and recover
 ambiguous cross-store transactions without revoking the old peer. No live
 caller or activation is added. Signed Keychain acceptance remains #263.
+
+## Ordinary startup containment
+
+The real PacketTunnel startup now checks presence of both rotation stage and
+rotation intent, plus pending PSK stage, before DNS, before reading the old
+identity, immediately before Rust codec allocation, and after the async
+network-settings callback before UDP connect. The presence-only query never
+reads staged private bytes; present malformed records and Keychain errors
+block ordinary startup. The old identity is not selected when a pending
+record is observed. This is intentionally not an atomic process fence: a
+record can appear between checks, and an already running tunnel is not
+quiesced by this change. The future credential owner must enforce exclusive
+app/extension lifetime fencing, quiesce existing sessions, and recover or
+clear records only after exact authorized commit. Signed acceptance #263
+remains deferred; no live rotation dispatch or activation is introduced.

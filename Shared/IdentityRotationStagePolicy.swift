@@ -177,6 +177,16 @@ enum IdentityRotationIntentPolicy {
     enum Failure: Error, Equatable { case invalidIntent, invalidRecord, conflict, missingIntent, changedIntent, candidateMismatch }
     private static let maxBytes = 2048
 
+    enum StartupFailure: Error, Equatable { case pendingRotation }
+
+    /// Presence-only observations. Any stage or intent, even malformed,
+    /// blocks ordinary startup. Store errors propagate, never become absence.
+    /// Repeated observations are containment, not a cross-process fence.
+    static func requireClearForStartup(stageExists: () throws -> Bool,
+                                       intentExists: () throws -> Bool) throws {
+        guard try !stageExists(), try !intentExists() else { throw StartupFailure.pendingRotation }
+    }
+
     /// Insert only. A competing winner is accepted only if it matches
     /// the complete intended transaction, roster and exact staged candidate.
     /// An ambiguous insert failure must be recovered, never overwritten.
