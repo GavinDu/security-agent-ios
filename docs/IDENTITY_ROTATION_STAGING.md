@@ -32,3 +32,21 @@ checks alone do not prove native preference binding or atomic exclusion of
 other processes. The future authenticated owner must supply those guarantees,
 including an exact daemon/handshake receipt and a crash-safe activation and
 revocation protocol. No activation path is added.
+
+## Exact candidate recovery and observed readback stability
+
+Post-intent read-only recovery must now supply the exact candidate public key
+from the authenticated owner's durable rotation intent. A different valid
+candidate with the same server/client/transaction is rejected. Pre-intent
+insert interruption can use the existing insert-only stage retry; that path
+must not be used after an intent or dispatch has been recorded. Both stage
+retry and recovery compare the complete canonical record across observations
+and recheck the active identity. X25519 clamping means public key equality
+alone is not a byte-for-byte stability check. No candidate private key is
+returned, changed, activated or deleted by this policy.
+
+These reads are not a cross-process fence, and candidate public key equality
+is not proof of handshake or remote enrollment. The future owner must persist
+intent and exact peer/slot evidence under exclusive ownership, bind candidate
+handshake evidence to this intent, and prove durable cutover before revoking
+the old peer. Lost-device revocation remains separately authenticated.

@@ -373,9 +373,11 @@ enum SharedKeychain {
 
     /// Read only, no candidate generation or Keychain mutation. The caller
     /// must still hold the authenticated cross-store transaction lease.
-    static func recoverRotationCandidate(binding: IdentityRotationStagePolicy.Binding)
+    static func recoverRotationCandidate(binding: IdentityRotationStagePolicy.Binding,
+                                         expectedCandidatePublicKey: String)
         throws -> IdentityRotationStagePolicy.Receipt {
         try IdentityRotationStagePolicy.recover(binding: binding,
+            expectedCandidatePublicKey: expectedCandidatePublicKey,
             readActivePublicKey: { try rotationActivePublicKey(binding: binding) },
             readStage: { try read(rotationStageAccount) },
             derivePublicKey: { secret in

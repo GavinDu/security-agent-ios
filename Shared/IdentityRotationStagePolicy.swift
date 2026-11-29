@@ -29,7 +29,7 @@ enum IdentityRotationStagePolicy {
         let candidatePrivateKey: Data
     }
 
-    enum StageError: Error, Equatable { case invalidBinding, invalidRecord, conflict, missingWinner, activeChanged }
+    enum StageError: Error, Equatable { case invalidBinding, invalidRecord, conflict, missingWinner, activeChanged, candidateChanged }
     private static let maxBytes = 2048
 
     /// A single insert-only staging slot prevents multiple orphan candidates.
@@ -47,8 +47,9 @@ enum IdentityRotationStagePolicy {
         guard try readActivePublicKey() == binding.activePublicKey else { throw StageError.activeChanged }
 
         if let existing = try readStage() {
-            return try verify(existing, binding: binding, readActivePublicKey: readActivePublicKey,
-                              derivePublicKey: derivePublicKey)
+            return try verifyStable(existing, binding: binding, expectedCandidate: nil,
+                                    readActivePublicKey: readActivePublicKey, readStage: readStage,
+                                    derivePublicKey: derivePublicKey)
         }
         let candidate = try generateCandidate()
         guard WireGuardPrivateIdentityPolicy.accepts(candidate) else { throw StageError.invalidRecord }
@@ -65,20 +66,50 @@ enum IdentityRotationStagePolicy {
         // Read back on success AND duplicate. An absent or malformed winner
         // is not permission to overwrite or silently generate another key.
         guard let winner = try readStage() else { throw StageError.missingWinner }
-        return try verify(winner, binding: binding, readActivePublicKey: readActivePublicKey,
-                          derivePublicKey: derivePublicKey)
+        return try verifyStable(winner, binding: binding, expectedCandidate: nil,
+                                readActivePublicKey: readActivePublicKey, readStage: readStage,
+                                derivePublicKey: derivePublicKey)
     }
 
-    /// Read-only recovery for an exact authenticated transaction owner.
-    /// Missing data is an error, never permission to create a candidate.
-    static func recover(binding: Binding, readActivePublicKey: () throws -> String,
+    /// Read-only recovery after the authenticated owner has recorded the
+    /// exact candidate public key in its durable intent. Do not adopt a
+    /// different candidate merely because it has the same transaction ID.
+    /// A pre-intent interrupted insert belongs to stage retry, never to
+    /// post-intent recovery or dispatch. No private bytes are returned.
+    static func recover(binding: Binding, expectedCandidatePublicKey: String,
+                        readActivePublicKey: () throws -> String,
                         readStage: () throws -> Data?,
                         derivePublicKey: (Data) throws -> String) throws -> Receipt {
-        guard binding.isValid else { throw StageError.invalidBinding }
+        guard binding.isValid,
+              CanonicalWireGuardPublicKeyPolicy.accepts(expectedCandidatePublicKey),
+              expectedCandidatePublicKey != binding.activePublicKey,
+              expectedCandidatePublicKey != binding.serverPublicKey else {
+            throw StageError.invalidBinding
+        }
         guard try readActivePublicKey() == binding.activePublicKey else { throw StageError.activeChanged }
         guard let existing = try readStage() else { throw StageError.missingWinner }
-        return try verify(existing, binding: binding, readActivePublicKey: readActivePublicKey,
-                          derivePublicKey: derivePublicKey)
+        return try verifyStable(existing, binding: binding, expectedCandidate: expectedCandidatePublicKey,
+                                readActivePublicKey: readActivePublicKey, readStage: readStage,
+                                derivePublicKey: derivePublicKey)
+    }
+
+    /// Compare complete canonical bytes, not merely derived public key:
+    /// X25519 clamping can map distinct private bytes to the same key.
+    /// Repeated reads detect observed drift, not atomicity; the caller
+    /// still must own the cross-process identity/profile fence.
+    private static func verifyStable(_ data: Data, binding: Binding, expectedCandidate: String?,
+                                     readActivePublicKey: () throws -> String,
+                                     readStage: () throws -> Data?,
+                                     derivePublicKey: (Data) throws -> String) throws -> Receipt {
+        let receipt = try verify(data, binding: binding, readActivePublicKey: readActivePublicKey,
+                                 derivePublicKey: derivePublicKey)
+        if let expectedCandidate, receipt.candidatePublicKey != expectedCandidate {
+            throw StageError.candidateChanged
+        }
+        guard let after = try readStage() else { throw StageError.missingWinner }
+        guard after == data else { throw StageError.candidateChanged }
+        guard try readActivePublicKey() == binding.activePublicKey else { throw StageError.activeChanged }
+        return receipt
     }
 
     private static func verify(_ data: Data, binding: Binding,
