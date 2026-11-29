@@ -147,7 +147,7 @@ pub fn authorize_freshness(stream: UnixStream, grant: LocalFreshnessGrant, budge
 }
 
 #[cfg(target_os = "macos")]
-fn peer_identity(stream: &UnixStream) -> Result<PeerIdentity, AuthError> {
+pub(crate) fn peer_identity(stream: &UnixStream) -> Result<PeerIdentity, AuthError> {
     darwin::peer_identity(stream)
 }
 
