@@ -88,15 +88,23 @@ import Foundation
             clientPublicKey: client, independentlyPinnedSigner: pin)
         let adapterChallenge = await adapterSession.challenge
         let lease = MacPeerMutationLease(id: UUID(), daemonGeneration: UUID(), serverPublicKey: server, intent: intent)
+        let authorizedFrame = MacPeerOwnerRequestFrame.encodeFreshness(requestID: request,
+            daemonGeneration: lease.daemonGeneration, rosterEpoch: prior.epoch,
+            expectedRevision: prior.revision, serverPublicKey: server, clientPublicKey: client,
+            nonce: adapterChallenge.nonce)!
         var adapterDrift = false
         var adapterPin = pin
         var signCalls = 0
+        var captureCalls = 0
         func adapter(deadline: ContinuousClock.Instant = ContinuousClock().now.advanced(by: .seconds(5)),
-                     corruptSignature: Bool = false) -> MacFreshnessJournalSignerAdapter {
+                     corruptSignature: Bool = false, frame: Data? = nil) -> MacFreshnessJournalSignerAdapter {
             MacFreshnessJournalSignerAdapter(journal: journal, lease: lease, challenge: adapterChallenge,
-                expectedSigner: pin, deadline: deadline,
-                capture: { .init(lease: lease, transactionID: nil,
-                    inventory: inventory(server, adapterDrift ? [] : plan.after)) },
+                expectedSigner: pin, authorizedFrame: frame ?? authorizedFrame, deadline: deadline,
+                capture: {
+                    captureCalls += 1
+                    return .init(lease: lease, transactionID: nil,
+                        inventory: inventory(server, adapterDrift ? [] : plan.after))
+                },
                 readSigner: { adapterPin }, sign: { eligible, expected in
                     signCalls += 1
                     let signed = try MacEnrollmentSignerPolicy.signFresh(eligible, expectedSigner: expected,
@@ -108,6 +116,23 @@ import Foundation
                     return signed
                 })
         }
+        // A changed byte in any authenticated field, including reserved
+        // bytes and the nonce, must fail before inventory or signer I/O.
+        for offset in 0..<authorizedFrame.count {
+            var changed = authorizedFrame
+            changed[offset] ^= 1
+            do {
+                _ = try adapter(frame: changed).observe()
+                preconditionFailure("substituted authorized frame accepted")
+            } catch MacFreshnessJournalSignerAdapter.Failure.invalidEvidence {}
+        }
+        for malformed in [Data(authorizedFrame.dropLast()), authorizedFrame + Data([0])] {
+            do {
+                _ = try adapter(frame: malformed).observe()
+                preconditionFailure("invalid authorized frame length accepted")
+            } catch MacFreshnessJournalSignerAdapter.Failure.invalidEvidence {}
+        }
+        precondition(captureCalls == 0 && signCalls == 0)
         let backend = adapter()
         let initial = try backend.observe()
         let adapterWire = try backend.signAndVerify(initial: initial)

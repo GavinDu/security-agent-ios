@@ -31,15 +31,19 @@ class MacFreshnessIssuerBoundaryTests(unittest.TestCase):
         adapter = source.split("struct MacFreshnessJournalSignerAdapter", 1)[1]
         for token in ["journal.load()", "let observation = try capture()", "let signer = try readSigner()",
                       "signer == expectedSigner", "guard try journal.load() == record",
+                      "MacPeerOwnerRequestFrame.encodeFreshness(", "reconstructed == authorizedFrame",
                       "guard try observe() == initial", "response.verifies(", "ContinuousClock().now < deadline"]:
             self.assertIn(token, adapter)
         self.assertEqual(adapter.count("guard try observe() == initial"), 2)
+        self.assertLess(adapter.index("reconstructed == authorizedFrame"), adapter.index("let record = try journal.load()"))
+        self.assertLess(adapter.index("reconstructed == authorizedFrame"), adapter.index("let observation = try capture()"))
         for token in ["journal.bootstrap(", "journal.replace(", "commission(", "owner.release(", "UnixStream", "Task {"]:
             self.assertNotIn(token, adapter)
         store = (ROOT / "macos/AgentMac/MacEnrollmentSignerStore.swift").read_text()
         factory = store.split("static func freshnessAdapter(", 1)[1].split("static func sign(", 1)[0]
         self.assertIn("try existing(server: journal.serverPublicKey, expectedSigner: expectedSigner,", factory)
         self.assertIn("readVerifiedServer: readVerifiedServer", factory)
+        self.assertIn("authorizedFrame: authorizedFrame", factory)
         self.assertIn("try signFresh(eligible, expectedSigner: pin)", factory)
         self.assertNotIn("commission(", factory)
         for path in (ROOT / "macos/AgentMac").glob("*.swift"):

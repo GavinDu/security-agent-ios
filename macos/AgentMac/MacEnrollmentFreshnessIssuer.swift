@@ -215,6 +215,10 @@ struct MacFreshnessJournalSignerAdapter {
     let lease: MacPeerMutationLease
     let challenge: EnrollmentReceiptFreshnessSession.Challenge
     let expectedSigner: Data
+    // Exact public SAPF bytes supplied by the already authenticated Rust
+    // owner. Byte equality binds every field, not just the nonce. These
+    // bytes are not themselves an authentication capability.
+    let authorizedFrame: Data
     // Owner supplies its remaining monotonic approval budget; never renew it
     // inside a callback. The future FFI must translate remaining duration,
     // not compare Rust Instant with Swift ContinuousClock ticks.
@@ -232,7 +236,14 @@ struct MacFreshnessJournalSignerAdapter {
     /// The real owner still supplies process exclusion and bounded callbacks.
     func observe() throws -> Observation {
         try checkDeadline()
-        guard lease.serverPublicKey == journal.serverPublicKey,
+        guard case let .enroll(requestID, prior, client) = lease.intent,
+              requestID == challenge.requestID, client == challenge.clientPublicKey,
+              let reconstructed = MacPeerOwnerRequestFrame.encodeFreshness(requestID: requestID,
+                daemonGeneration: lease.daemonGeneration, rosterEpoch: prior.epoch,
+                expectedRevision: prior.revision, serverPublicKey: lease.serverPublicKey,
+                clientPublicKey: client, nonce: challenge.nonce),
+              reconstructed == authorizedFrame,
+              lease.serverPublicKey == journal.serverPublicKey,
               challenge.serverPublicKey == journal.serverPublicKey,
               expectedSigner.count == 32, expectedSigner.contains(where: { $0 != 0 }),
               expectedSigner != Data(base64Encoded: challenge.serverPublicKey),

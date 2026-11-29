@@ -54,12 +54,14 @@ enum MacEnrollmentSignerStore {
     /// No signer commissioning or private material is exposed.
     static func freshnessAdapter(journal: MacPeerRosterJournal, lease: MacPeerMutationLease,
                                  challenge: EnrollmentReceiptFreshnessSession.Challenge,
-                                 expectedSigner: Data, deadline: ContinuousClock.Instant,
+                                 expectedSigner: Data, authorizedFrame: Data,
+                                 deadline: ContinuousClock.Instant,
                                  capture: @escaping () throws -> MacPeerMutationObservation,
                                  readVerifiedServer: @escaping () throws -> String)
         -> MacFreshnessJournalSignerAdapter {
         MacFreshnessJournalSignerAdapter(journal: journal, lease: lease, challenge: challenge,
-            expectedSigner: expectedSigner, deadline: deadline, capture: capture,
+            expectedSigner: expectedSigner, authorizedFrame: authorizedFrame,
+            deadline: deadline, capture: capture,
             readSigner: {
                 try existing(server: journal.serverPublicKey, expectedSigner: expectedSigner,
                     readVerifiedServer: readVerifiedServer).signingPublicKey

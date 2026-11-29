@@ -444,7 +444,7 @@ jobs:
             Shared/CanonicalWireGuardPublicKeyPolicy.swift Shared/UniqueFlatJSONObjectPolicy.swift \
             Shared/IPhonePairingImportPolicy.swift Shared/MacPeerAddressAllocationPolicy.swift \
             Shared/MacPeerPublicInventory.swift Shared/VerifiedEnrollmentReceiptPolicy.swift Shared/MacSignedEnrollmentReceipt.swift \
-            Shared/EnrollmentReceiptFreshnessPolicy.swift macos/AgentMac/MacEnrollmentFreshnessIssuer.swift \
+            Shared/EnrollmentReceiptFreshnessPolicy.swift Shared/MacPeerOwnerRequestFrame.swift macos/AgentMac/MacEnrollmentFreshnessIssuer.swift \
             macos/AgentMac/MacEnrollmentSignerPolicy.swift macos/AgentMac/MacEnrollmentReceiptIssuer.swift \
             Tests/build/mac_enrollment_signer_smoke.swift
           "$RUNNER_TEMP/mac-enrollment-signer-tests"
@@ -456,7 +456,7 @@ jobs:
             Shared/CanonicalWireGuardPublicKeyPolicy.swift Shared/UniqueFlatJSONObjectPolicy.swift \
             Shared/IPhonePairingImportPolicy.swift Shared/MacPeerAddressAllocationPolicy.swift \
             Shared/MacPeerPublicInventory.swift Shared/VerifiedEnrollmentReceiptPolicy.swift Shared/MacSignedEnrollmentReceipt.swift \
-            Shared/EnrollmentReceiptFreshnessPolicy.swift macos/AgentMac/MacEnrollmentFreshnessIssuer.swift \
+            Shared/EnrollmentReceiptFreshnessPolicy.swift Shared/MacPeerOwnerRequestFrame.swift macos/AgentMac/MacEnrollmentFreshnessIssuer.swift \
             macos/AgentMac/MacEnrollmentSignerPolicy.swift macos/AgentMac/MacEnrollmentReceiptIssuer.swift \
             Tests/build/mac_enrollment_receipt_issuer_smoke.swift
           "$RUNNER_TEMP/mac-enrollment-receipt-issuer-tests"
@@ -468,7 +468,7 @@ jobs:
             Shared/CanonicalWireGuardPublicKeyPolicy.swift Shared/UniqueFlatJSONObjectPolicy.swift \
             Shared/IPhonePairingImportPolicy.swift Shared/MacPeerAddressAllocationPolicy.swift \
             Shared/MacPeerPublicInventory.swift Shared/VerifiedEnrollmentReceiptPolicy.swift Shared/MacSignedEnrollmentReceipt.swift \
-            Shared/EnrollmentReceiptFreshnessPolicy.swift macos/AgentMac/MacEnrollmentFreshnessIssuer.swift \
+            Shared/EnrollmentReceiptFreshnessPolicy.swift Shared/MacPeerOwnerRequestFrame.swift macos/AgentMac/MacEnrollmentFreshnessIssuer.swift \
             macos/AgentMac/MacEnrollmentSignerPolicy.swift macos/AgentMac/MacEnrollmentReceiptIssuer.swift \
             Tests/build/mac_enrollment_freshness_issuer_smoke.swift
           "$RUNNER_TEMP/mac-enrollment-freshness-tests"
