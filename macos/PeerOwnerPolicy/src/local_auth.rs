@@ -304,7 +304,9 @@ mod tests {
 mod freshness_auth_tests {
     use super::*;
     use crate::freshness::{self, FreshnessRequest};
+    #[cfg(target_os = "macos")]
     use std::io::Write;
+    #[cfg(target_os = "macos")]
     use std::net::Shutdown;
 
     #[cfg(target_os = "macos")]

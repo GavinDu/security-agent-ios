@@ -175,4 +175,25 @@ mod tests {
             assert!(matches!(read_single_request(reader, budget), Err(ReadError::InvalidBudget)));
         }
     }
+
+    #[test]
+    fn freshness_ingress_requires_exact_frame_eof_and_budget() {
+        let frame = crate::freshness::frame();
+        for (payload, expected) in [
+            (frame[..frame.len()-1].to_vec(), ReadError::Truncated),
+            ([frame.as_slice(), &[0]].concat(), ReadError::TrailingData),
+        ] {
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            writer.write_all(&payload).unwrap();
+            writer.shutdown(Shutdown::Write).unwrap();
+            assert!(matches!(read_freshness_request(reader, Duration::from_secs(2)), Err(e) if e == expected));
+        }
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        writer.write_all(&frame).unwrap();
+        assert!(matches!(read_freshness_request(reader, Duration::from_millis(100)), Err(ReadError::Deadline)));
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        writer.write_all(&frame).unwrap();
+        writer.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(read_freshness_request(reader, Duration::from_secs(2)).unwrap().0.nonce(), [5; 32]);
+    }
 }

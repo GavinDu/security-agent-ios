@@ -594,4 +594,18 @@ mod freshness_tests {
             assert!(matches!(gate.acquire(*request.original(), evidence.prior.clone()), Err(GateError::Quarantined)));
         }
     }
+
+    #[test]
+    fn mutation_excludes_freshness_and_expired_finish_discards_response() {
+        let (request, evidence) = fixture();
+        let mut gate = OwnerGate::new([2; 16]).unwrap();
+        let (mutation, _) = gate.acquire(*request.original(), evidence.prior.clone()).unwrap();
+        assert!(matches!(gate.acquire_freshness_inner(request, evidence.clone(), expiry()), Err(GateError::Busy)));
+        gate.release(mutation).unwrap();
+        let lease = gate.acquire_freshness_inner(request, evidence.clone(), expiry()).unwrap();
+        if let State::Freshness(active) = &mut gate.state { active.expires = Instant::now(); }
+        assert_eq!(gate.finish_freshness(lease, evidence.clone()), Err(GateError::InvalidEvidence));
+        let next = gate.acquire_freshness_inner(request, evidence.clone(), expiry()).unwrap();
+        gate.finish_freshness(next, evidence).unwrap();
+    }
 }
