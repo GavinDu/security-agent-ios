@@ -45,3 +45,19 @@ class IdentityRotationStageBoundaryTests(unittest.TestCase):
         self.assertNotIn("generateCandidate:", recovery)
         for path in (ROOT / "ios").rglob("*.swift"):
             self.assertNotIn("recoverRotationCandidate(", path.read_text())
+
+    def test_public_intent_is_insert_only_and_preintent_retry_is_fenced(self):
+        source = (ROOT / "Shared/SecretStore.swift").read_text()
+        self.assertIn('rotationIntentAccount = "iphone.rotation.intent.v1"', source)
+        persist = source.split("static func persistRotationIntent", 1)[1].split("static func recoverRotationIntent", 1)[0]
+        for expected in ("SecItemAdd", "errSecDuplicateItem", "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly",
+                         "kSecAttrSynchronizable as String] = false", "recoverRotationCandidate"):
+            self.assertIn(expected, persist)
+        recovery = source.split("static func recoverRotationIntent", 1)[1].split("static func stageRotationCandidate", 1)[0]
+        self.assertNotIn("SecItemAdd", recovery)
+        stage = source.split("static func stageRotationCandidate", 1)[1].split("static func recoverRotationCandidate", 1)[0]
+        self.assertGreaterEqual(stage.count("read(rotationIntentAccount) == nil"), 3)
+        self.assertIn("private static func recoverRotationCandidate", source)
+        for path in (ROOT / "ios").rglob("*.swift"):
+            for name in ("persistRotationIntent(", "recoverRotationIntent("):
+                self.assertNotIn(name, path.read_text())

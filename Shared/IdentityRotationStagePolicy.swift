@@ -139,3 +139,107 @@ enum IdentityRotationStagePolicy {
         return bytes
     }
 }
+
+
+/// Local public-only durable pre-dispatch intent. A future authenticated
+/// owner supplies the exact independently verified old roster binding and
+/// holds the cross-process fence. Persistence is not remote authorization,
+/// dispatch, handshake evidence, activation or permission to revoke.
+enum IdentityRotationIntentPolicy {
+    struct RosterBinding: Codable, Equatable, Sendable {
+        let epoch: UUID
+        let revision: UInt64
+        let oldSlot: UInt8
+
+        var isValid: Bool {
+            epoch.uuidString != "00000000-0000-0000-0000-000000000000" &&
+            revision < UInt64.max && (2...254).contains(Int(oldSlot))
+        }
+    }
+
+    struct Intent: Codable, Equatable, Sendable {
+        let binding: IdentityRotationStagePolicy.Binding
+        let roster: RosterBinding
+        let candidatePublicKey: String
+
+        var isValid: Bool {
+            binding.isValid && roster.isValid &&
+            CanonicalWireGuardPublicKeyPolicy.accepts(candidatePublicKey) &&
+            candidatePublicKey != binding.activePublicKey &&
+            candidatePublicKey != binding.serverPublicKey
+        }
+    }
+
+    private struct Record: Codable {
+        let version: Int
+        let intent: Intent
+    }
+    enum Failure: Error, Equatable { case invalidIntent, invalidRecord, conflict, missingIntent, changedIntent, candidateMismatch }
+    private static let maxBytes = 2048
+
+    /// Insert only. A competing winner is accepted only if it matches
+    /// the complete intended transaction, roster and exact staged candidate.
+    /// An ambiguous insert failure must be recovered, never overwritten.
+    static func persist(_ intent: Intent, readIntent: () throws -> Data?,
+                        recoverStage: (String) throws -> IdentityRotationStagePolicy.Receipt,
+                        insertIfAbsent: (Data) throws -> ImmutableIdentityInstaller.InsertResult) throws -> Intent {
+        guard intent.isValid else { throw Failure.invalidIntent }
+        let bytes = try encode(.init(version: 1, intent: intent))
+        if let existing = try readIntent() {
+            guard try decode(existing) == intent else { throw Failure.conflict }
+            return try stable(existing, intent: intent, readIntent: readIntent, recoverStage: recoverStage)
+        }
+        try verifyStage(intent, recoverStage: recoverStage)
+        _ = try insertIfAbsent(bytes)
+        guard let winner = try readIntent() else { throw Failure.missingIntent }
+        guard try decode(winner) == intent else { throw Failure.conflict }
+        return try stable(winner, intent: intent, readIntent: readIntent, recoverStage: recoverStage)
+    }
+
+    /// Recover the recorded candidate, never mint a new one. Binding and
+    /// old roster must be supplied from the independently trusted owner,
+    /// not inferred as authority from an untrusted wire response.
+    static func recover(binding: IdentityRotationStagePolicy.Binding, roster: RosterBinding,
+                        readIntent: () throws -> Data?,
+                        recoverStage: (String) throws -> IdentityRotationStagePolicy.Receipt) throws -> Intent {
+        guard binding.isValid, roster.isValid else { throw Failure.invalidIntent }
+        guard let bytes = try readIntent() else { throw Failure.missingIntent }
+        let intent = try decode(bytes)
+        guard intent.binding == binding, intent.roster == roster else { throw Failure.conflict }
+        return try stable(bytes, intent: intent, readIntent: readIntent, recoverStage: recoverStage)
+    }
+
+    private static func stable(_ bytes: Data, intent: Intent, readIntent: () throws -> Data?,
+                               recoverStage: (String) throws -> IdentityRotationStagePolicy.Receipt) throws -> Intent {
+        try verifyStage(intent, recoverStage: recoverStage)
+        guard let after = try readIntent() else { throw Failure.missingIntent }
+        guard after == bytes else { throw Failure.changedIntent }
+        try verifyStage(intent, recoverStage: recoverStage)
+        guard let final = try readIntent() else { throw Failure.missingIntent }
+        guard final == bytes else { throw Failure.changedIntent }
+        return intent
+    }
+
+    private static func verifyStage(_ intent: Intent,
+                                    recoverStage: (String) throws -> IdentityRotationStagePolicy.Receipt) throws {
+        let receipt = try recoverStage(intent.candidatePublicKey)
+        guard receipt.binding == intent.binding, receipt.candidatePublicKey == intent.candidatePublicKey
+        else { throw Failure.candidateMismatch }
+    }
+
+    private static func decode(_ bytes: Data) throws -> Intent {
+        guard !bytes.isEmpty, bytes.count <= maxBytes,
+              let record = try? JSONDecoder().decode(Record.self, from: bytes),
+              record.version == 1, record.intent.isValid,
+              try encode(record) == bytes else { throw Failure.invalidRecord }
+        return record.intent
+    }
+
+    private static func encode(_ record: Record) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let bytes = try encoder.encode(record)
+        guard bytes.count <= maxBytes else { throw Failure.invalidRecord }
+        return bytes
+    }
+}

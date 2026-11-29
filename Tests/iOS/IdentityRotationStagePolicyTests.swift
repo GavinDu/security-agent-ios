@@ -248,4 +248,58 @@ final class IdentityRotationStagePolicyTests: XCTestCase {
                 XCTAssertEqual($0 as? IdentityRotationStagePolicy.StageError, .invalidBinding)
             }
     }
+
+    func testDurableIntentExactWinnerAndRecovery() throws {
+        let active = try derive(Data(repeating: 3, count: 32))
+        let binding = IdentityRotationStagePolicy.Binding(transactionID: UUID(),
+            serverPublicKey: key(42), activePublicKey: active)
+        var stageBytes: Data?
+        let stage = try IdentityRotationStagePolicy.stage(binding: binding,
+            readActivePublicKey: { active }, readStage: { stageBytes },
+            generateCandidate: { Data(repeating: 7, count: 32) }, derivePublicKey: derive,
+            insertIfAbsent: { stageBytes = $0; return .inserted })
+        let roster = IdentityRotationIntentPolicy.RosterBinding(epoch: UUID(), revision: 12, oldSlot: 3)
+        let intent = IdentityRotationIntentPolicy.Intent(binding: binding, roster: roster,
+            candidatePublicKey: stage.candidatePublicKey)
+        var stored: Data?
+        var inserts = 0
+        func recoverStage(_ candidate: String) throws -> IdentityRotationStagePolicy.Receipt {
+            try IdentityRotationStagePolicy.recover(binding: binding, expectedCandidatePublicKey: candidate,
+                readActivePublicKey: { active }, readStage: { stageBytes }, derivePublicKey: derive)
+        }
+        func persist(_ value: IdentityRotationIntentPolicy.Intent) throws -> IdentityRotationIntentPolicy.Intent {
+            try IdentityRotationIntentPolicy.persist(value, readIntent: { stored }, recoverStage: recoverStage,
+                insertIfAbsent: { inserts += 1; stored = $0; return .inserted })
+        }
+        XCTAssertEqual(try persist(intent), intent)
+        XCTAssertEqual(try persist(intent), intent)
+        XCTAssertEqual(inserts, 1)
+        let original = stored
+        XCTAssertEqual(try IdentityRotationIntentPolicy.recover(binding: binding, roster: roster,
+            readIntent: { stored }, recoverStage: recoverStage), intent)
+        XCTAssertThrowsError(try persist(.init(binding: binding,
+            roster: .init(epoch: roster.epoch, revision: roster.revision, oldSlot: 4),
+            candidatePublicKey: stage.candidatePublicKey))) {
+                XCTAssertEqual($0 as? IdentityRotationIntentPolicy.Failure, .conflict)
+            }
+        XCTAssertEqual(stored, original)
+        XCTAssertThrowsError(try IdentityRotationIntentPolicy.recover(binding: binding, roster: roster,
+            readIntent: { Data("invalid".utf8) }, recoverStage: recoverStage)) {
+                XCTAssertEqual($0 as? IdentityRotationIntentPolicy.Failure, .invalidRecord)
+            }
+        var reads = 0
+        XCTAssertThrowsError(try IdentityRotationIntentPolicy.recover(binding: binding, roster: roster,
+            readIntent: { reads += 1; return reads == 1 ? stored : Data("changed".utf8) },
+            recoverStage: recoverStage)) {
+                XCTAssertEqual($0 as? IdentityRotationIntentPolicy.Failure, .changedIntent)
+            }
+        stageBytes = nil
+        XCTAssertThrowsError(try IdentityRotationIntentPolicy.recover(binding: binding, roster: roster,
+            readIntent: { stored }, recoverStage: recoverStage)) {
+                XCTAssertEqual($0 as? IdentityRotationStagePolicy.StageError, .missingWinner)
+            }
+        XCTAssertEqual(inserts, 1)
+        XCTAssertEqual(stored, original)
+    }
+
 }

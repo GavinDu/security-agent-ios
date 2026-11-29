@@ -10,6 +10,7 @@ enum SharedKeychain {
     private static let pskAccount = "wireguard.preSharedKey"
     private static let boundPSKAccount = "wireguard.preSharedKey.bound.v1"
     private static let rotationStageAccount = "iphone.rotation.stage.v1"
+    private static let rotationIntentAccount = "iphone.rotation.intent.v1"
     private static let pskStageAccount = "wireguard.preSharedKey.stage.v1"
 
     enum KeychainError: LocalizedError {
@@ -364,7 +365,8 @@ enum SharedKeychain {
               let profile = SharedProfileStore.load(),
               profile.publicKey == serverPublicKey, profile.requiredPSK == nil,
               try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
-              try read(rotationStageAccount) == nil else { throw KeychainError.invalidSecret }
+              try read(rotationStageAccount) == nil,
+              try read(rotationIntentAccount) == nil else { throw KeychainError.invalidSecret }
     }
 
     /// Local readback gate only. Rotation of PSK-protected peers requires
@@ -378,6 +380,39 @@ enum SharedKeychain {
             .publicKey.rawRepresentation.base64EncodedString()
     }
 
+    /// Persist only under the future authenticated owner's process fence.
+    /// Separate device-only public metadata; never copy into QR or defaults.
+    /// No dispatch or activation follows from successful local persistence.
+    static func persistRotationIntent(_ intent: IdentityRotationIntentPolicy.Intent)
+        throws -> IdentityRotationIntentPolicy.Intent {
+        try IdentityRotationIntentPolicy.persist(intent,
+            readIntent: { try read(rotationIntentAccount) },
+            recoverStage: { candidate in
+                try recoverRotationCandidate(binding: intent.binding, expectedCandidatePublicKey: candidate)
+            }, insertIfAbsent: { bytes in
+                var q = try query(rotationIntentAccount)
+                q[kSecValueData as String] = bytes
+                q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+                q[kSecAttrSynchronizable as String] = false
+                let status = SecItemAdd(q as CFDictionary, nil)
+                switch status {
+                case errSecSuccess: return .inserted
+                case errSecDuplicateItem: return .alreadyExists
+                default: throw KeychainError.osStatus(status)
+                }
+            })
+    }
+
+    static func recoverRotationIntent(binding: IdentityRotationStagePolicy.Binding,
+                                      roster: IdentityRotationIntentPolicy.RosterBinding)
+        throws -> IdentityRotationIntentPolicy.Intent {
+        try IdentityRotationIntentPolicy.recover(binding: binding, roster: roster,
+            readIntent: { try read(rotationIntentAccount) },
+            recoverStage: { candidate in
+                try recoverRotationCandidate(binding: binding, expectedCandidatePublicKey: candidate)
+            })
+    }
+
     /// Future rotation owner only; not called by UI or PacketTunnel.
     /// The active identity remains immutable. No candidate can be activated
     /// or discarded until the authenticated rotation protocol is implemented.
@@ -387,9 +422,15 @@ enum SharedKeychain {
             try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: secret)
                 .publicKey.rawRepresentation.base64EncodedString()
         }
-        return try IdentityRotationStagePolicy.stage(
+        // Any recorded intent (including a corrupt record) forbids the
+        // pre-intent retry path. Repeated checks are not atomic exclusion.
+        guard try read(rotationIntentAccount) == nil else { throw KeychainError.invalidSecret }
+        let receipt = try IdentityRotationStagePolicy.stage(
             binding: binding,
-            readActivePublicKey: { try rotationActivePublicKey(binding: binding) },
+            readActivePublicKey: {
+                guard try read(rotationIntentAccount) == nil else { throw KeychainError.invalidSecret }
+                return try rotationActivePublicKey(binding: binding)
+            },
             readStage: { try read(rotationStageAccount) },
             generateCandidate: { Curve25519.KeyAgreement.PrivateKey().rawRepresentation },
             derivePublicKey: publicKey,
@@ -406,11 +447,13 @@ enum SharedKeychain {
                 }
             }
         )
+        guard try read(rotationIntentAccount) == nil else { throw KeychainError.invalidSecret }
+        return receipt
     }
 
     /// Read only, no candidate generation or Keychain mutation. The caller
     /// must still hold the authenticated cross-store transaction lease.
-    static func recoverRotationCandidate(binding: IdentityRotationStagePolicy.Binding,
+    private static func recoverRotationCandidate(binding: IdentityRotationStagePolicy.Binding,
                                          expectedCandidatePublicKey: String)
         throws -> IdentityRotationStagePolicy.Receipt {
         try IdentityRotationStagePolicy.recover(binding: binding,
