@@ -1,12 +1,49 @@
 import CryptoKit
 import Foundation
 
-/// The future real owner MUST authenticate the original request and bind
-/// the challenge to the same authorized client and exclusive replay lease.
-/// A Swift return value is not proof of OS identity or process exclusion.
-protocol MacEnrollmentFreshnessOwner: MacPeerMutationOwner {
+/// Terminal result describes the owner-side write, not client verification.
+enum MacFreshnessFinishDisposition: Equatable, Sendable {
+    case delivered, refused, expired, quarantined, ambiguous
+}
+
+enum MacFreshnessAbortDisposition: Equatable, Sendable {
+    case contained, quarantined, ambiguous
+}
+
+enum MacFreshnessAbortReason: Equatable, Sendable {
+    case cancelled, invalidEvidence
+}
+
+enum MacFreshnessIssuanceResult: Equatable, Sendable {
+    case busy, refused, cancelled
+    case aborted(MacFreshnessAbortReason, MacFreshnessAbortDisposition)
+    case finished(MacFreshnessFinishDisposition)
+}
+
+/// A distinct read-only owner contract: never expose generic mutation,
+/// release or an arbitrary reply connection. A real implementation MUST
+/// bind the exact authenticated challenge to its Rust FreshnessReply,
+/// hold the process fence and signer lifecycle fence through completion.
+/// An acquisition error must leave no usable reply; ambiguous acquisition
+/// must remain contained. The nonthrowing terminal operations MUST consume
+/// the reply exactly once, even when the caller's task is cancelled.
+/// Uncertain evidence must quarantine; uncertain writes must never retry.
+/// No live adapter or OS authorization is established by this protocol.
+protocol MacEnrollmentFreshnessOwner: Sendable {
     func acquireFreshness(serverPublicKey: String, intent: MacPeerMutationIntent,
                           challenge: EnrollmentReceiptFreshnessSession.Challenge) async throws -> MacPeerMutationLease
+    func initialInventory(lease: MacPeerMutationLease) async throws -> MacPeerMutationObservation
+    /// The actual owner must independently revalidate genuine final evidence
+    /// and the persisted signer, check cancellation and approval expiry,
+    /// then use Rust finish_freshness_and_reply on the original connection.
+    /// Return delivered only for completed bounded write; a lost ack or
+    /// uncertain write is ambiguous, never authority to send again.
+    func finishFreshness(lease: MacPeerMutationLease, finalRecord: MacPeerRosterRecord,
+                         finalObservation: MacPeerMutationObservation, expectedSigner: Data,
+                         signedPublicResponse: Data) async -> MacFreshnessFinishDisposition
+    /// Discard the connection without a reply. Release only with exact
+    /// no-write containment; otherwise quarantine. Must run on cancellation.
+    func abortFreshness(lease: MacPeerMutationLease) async -> MacFreshnessAbortDisposition
 }
 
 /// No arbitrary grant bytes accepted for signing. Derive them from the
@@ -71,9 +108,10 @@ actor MacEnrollmentFreshnessIssuer {
     }
 
     func issue(intent: MacPeerMutationIntent, challenge: EnrollmentReceiptFreshnessSession.Challenge,
-               expectedSigner: Data) async -> MacFreshEnrollmentResponse? {
-        guard !busy, !Task.isCancelled,
-              case let .enroll(requestID, _, client) = intent,
+               expectedSigner: Data) async -> MacFreshnessIssuanceResult {
+        guard !busy else { return .busy }
+        guard !Task.isCancelled else { return .cancelled }
+        guard case let .enroll(requestID, _, client) = intent,
               requestID == challenge.requestID, client == challenge.clientPublicKey,
               challenge.serverPublicKey == journal.serverPublicKey,
               challenge.nonce.count == 32, challenge.nonce.contains(where: { $0 != 0 }),
@@ -81,19 +119,37 @@ actor MacEnrollmentFreshnessIssuer {
               expectedSigner.contains(where: { $0 != 0 }),
               expectedSigner != Data(base64Encoded: client),
               expectedSigner != Data(base64Encoded: journal.serverPublicKey)
-              else { return nil }
+              else { return .refused }
         busy = true
         defer { busy = false }
         guard let lease = try? await owner.acquireFreshness(serverPublicKey: journal.serverPublicKey,
-            intent: intent, challenge: challenge) else { return nil }
-        let response = await underLease(lease, intent: intent, challenge: challenge, expectedSigner: expectedSigner)
-        await owner.release(lease: lease)
-        return Task.isCancelled ? nil : response
+            intent: intent, challenge: challenge) else { return Task.isCancelled ? .cancelled : .refused }
+        let prepared = await underLease(lease, intent: intent, challenge: challenge, expectedSigner: expectedSigner)
+        guard let prepared, !Task.isCancelled else {
+            let reason: MacFreshnessAbortReason = Task.isCancelled ? .cancelled : .invalidEvidence
+            // Always settle containment after an acquired lease, including
+            // cancellation. Never return signed bytes to an external sender.
+            let disposition = await owner.abortFreshness(lease: lease)
+            return .aborted(reason, disposition)
+        }
+        let disposition = await owner.finishFreshness(lease: lease, finalRecord: prepared.record,
+            finalObservation: prepared.observation, expectedSigner: expectedSigner,
+            signedPublicResponse: prepared.wire)
+        // Cancellation after a write may be observable by the receiver.
+        // Preserve the real terminal result, never claim no bytes were sent
+        // or retry/abort an already-consumed reply handle.
+        return .finished(disposition)
+    }
+
+    private struct Prepared {
+        let record: MacPeerRosterRecord
+        let observation: MacPeerMutationObservation
+        let wire: Data
     }
 
     private func underLease(_ lease: MacPeerMutationLease, intent: MacPeerMutationIntent,
                             challenge: EnrollmentReceiptFreshnessSession.Challenge,
-                            expectedSigner: Data) async -> MacFreshEnrollmentResponse? {
+                            expectedSigner: Data) async -> Prepared? {
         guard lease.intent == intent, lease.serverPublicKey == journal.serverPublicKey,
               !Task.isCancelled, let record = try? journal.load(),
               let before = try? await owner.initialInventory(lease: lease),
@@ -119,7 +175,8 @@ actor MacEnrollmentFreshnessIssuer {
               finalEligibility.grantBytes == eligible.grantBytes,
               finalEligibility.receipt == eligible.receipt,
               (try? readSigner(journal.serverPublicKey)) == expectedSigner,
+              let wire = response.canonicalWireBytes(),
               !Task.isCancelled else { return nil }
-        return response
+        return Prepared(record: final, observation: after, wire: wire)
     }
 }

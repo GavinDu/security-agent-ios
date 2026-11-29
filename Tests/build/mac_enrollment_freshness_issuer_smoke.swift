@@ -38,27 +38,49 @@ import Foundation
                 return signerDrift && signerReads % 2 == 0 ? Data(repeating: 1, count: 32) : pin
             })
         let response = await issuer.issue(intent: intent, challenge: challenge, expectedSigner: pin)
-        let signed = response!
-        let wire = signed.canonicalWireBytes()!
+        precondition(response == .finished(.delivered))
+        let wire = await owner.deliveredWire()!
         let verified = try await session.verifyWire(wire, readPersistedPin: { pin })
         precondition(verified.requestID == request)
         let counts = await owner.counts()
-        precondition(counts == [1, 2, 1])
+        precondition(counts == [1, 2, 1, 0])
         let wrongNonce = EnrollmentReceiptFreshnessSession.Challenge(nonce: Data(repeating: 8, count: 32),
             requestID: request, serverPublicKey: server, clientPublicKey: client)
         let unauthorized = await issuer.issue(intent: intent, challenge: wrongNonce, expectedSigner: pin)
-        precondition(unauthorized == nil)
+        precondition(unauthorized == .refused)
         let wrongPeer = EnrollmentReceiptFreshnessSession.Challenge(nonce: challenge.nonce,
             requestID: UUID(), serverPublicKey: server, clientPublicKey: client)
         let rejected = await issuer.issue(intent: intent, challenge: wrongPeer, expectedSigner: pin)
-        precondition(rejected == nil)
+        precondition(rejected == .refused)
+        for disposition in [MacFreshnessFinishDisposition.refused, .expired, .quarantined, .ambiguous] {
+            await owner.setFinish(disposition)
+            let outcome = await issuer.issue(intent: intent, challenge: challenge, expectedSigner: pin)
+            precondition(outcome == .finished(disposition))
+            let delivered = await owner.deliveredWire()
+            precondition(delivered == nil)
+        }
+        await owner.setFinish(.delivered)
+        // Cancellation after acquiring the real handle must still call
+        // exactly one abort, without attempting a reply.
+        await owner.setCancelOnAcquire()
+        let cancelled = await Task {
+            await issuer.issue(intent: intent, challenge: challenge, expectedSigner: pin)
+        }.value
+        precondition(cancelled == .aborted(.cancelled, .contained))
+        // Cancellation during the terminal write is ambiguous, not a
+        // signal to abort/retry or claim there was no delivery.
+        await owner.setCancelOnFinish()
+        let interrupted = await Task {
+            await issuer.issue(intent: intent, challenge: challenge, expectedSigner: pin)
+        }.value
+        precondition(interrupted == .finished(.ambiguous))
         signerDrift = true
         let changed = await issuer.issue(intent: intent, challenge: challenge, expectedSigner: pin)
-        precondition(changed == nil)
+        precondition(changed == .aborted(.invalidEvidence, .contained))
         signerDrift = false
         await owner.setDrift()
         let drift = await issuer.issue(intent: intent, challenge: challenge, expectedSigner: pin)
-        precondition(drift == nil)
+        precondition(drift == .aborted(.invalidEvidence, .quarantined))
         let current = await coordinator.snapshot()
         let revoke = await coordinator.prepare(.revoke(plan.after[0]), expected: current,
             readback: inventory(server, plan.after), terminalWriteFenced: true)!
@@ -67,7 +89,10 @@ import Foundation
         let noSign = MacEnrollmentFreshnessIssuer(journal: journal, owner: owner,
             sign: { _, _ in fatalError("revoked receipt reached signing") }, readSigner: { _ in pin })
         let stale = await noSign.issue(intent: intent, challenge: challenge, expectedSigner: pin)
-        precondition(stale == nil)
+        precondition(stale == .aborted(.invalidEvidence, .quarantined))
+        let terminalCounts = await owner.counts()
+        precondition(terminalCounts[0] == terminalCounts[2] + terminalCounts[3])
+        precondition(terminalCounts[2] == 6 && terminalCounts[3] == 4)
         print("Challenge-bound Mac freshness grant issuance passed")
     }
 
@@ -82,31 +107,62 @@ import Foundation
         let server: String
         let peers: [MacPeerAddressReservation]
         let authorized: EnrollmentReceiptFreshnessSession.Challenge
-        var acquires = 0, captures = 0, releases = 0, inLease = 0
+        var acquires = 0, captures = 0, finishes = 0, aborts = 0, inLease = 0
         var drift = false
+        var active: MacPeerMutationLease?
+        var wire: Data?
+        var disposition: MacFreshnessFinishDisposition = .delivered
+        var cancelOnAcquire = false, cancelOnFinish = false
         init(server: String, peers: [MacPeerAddressReservation], authorized: EnrollmentReceiptFreshnessSession.Challenge) {
             self.server = server; self.peers = peers; self.authorized = authorized
         }
         func setDrift() { drift = true }
-        func counts() -> [Int] { [acquires, captures, releases] }
-        func acquire(serverPublicKey: String, intent: MacPeerMutationIntent) async throws -> MacPeerMutationLease {
-            fatalError("generic lease cannot authorize freshness challenge")
-        }
+        func counts() -> [Int] { [acquires, captures, finishes, aborts] }
+        func deliveredWire() -> Data? { wire }
+        func setFinish(_ result: MacFreshnessFinishDisposition) { disposition = result }
+        func setCancelOnAcquire() { cancelOnAcquire = true }
+        func setCancelOnFinish() { cancelOnFinish = true }
         func acquireFreshness(serverPublicKey: String, intent: MacPeerMutationIntent,
                               challenge: EnrollmentReceiptFreshnessSession.Challenge) async throws -> MacPeerMutationLease {
             guard serverPublicKey == server, challenge == authorized else { throw Failure.denied }
-            acquires += 1; inLease = 0
-            return .init(id: UUID(), daemonGeneration: UUID(), serverPublicKey: server, intent: intent)
+            precondition(active == nil)
+            acquires += 1; inLease = 0; wire = nil
+            let lease = MacPeerMutationLease(id: UUID(), daemonGeneration: UUID(), serverPublicKey: server, intent: intent)
+            active = lease
+            if cancelOnAcquire {
+                cancelOnAcquire = false
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+            return lease
         }
         func initialInventory(lease: MacPeerMutationLease) async throws -> MacPeerMutationObservation {
+            precondition(active == lease)
             captures += 1; inLease += 1
             return .init(lease: lease, transactionID: nil,
                 inventory: MacEnrollmentFreshnessIssuerSmoke.inventory(server, drift && inLease > 1 ? [] : peers))
         }
-        func apply(plan: MacPeerRosterPlan, lease: MacPeerMutationLease) async throws { fatalError("no mutation") }
-        func terminalInventory(lease: MacPeerMutationLease, transactionID: UUID) async throws -> MacPeerMutationObservation {
-            fatalError("no mutation terminal")
+        func finishFreshness(lease: MacPeerMutationLease, finalRecord: MacPeerRosterRecord,
+                             finalObservation: MacPeerMutationObservation, expectedSigner: Data,
+                             signedPublicResponse: Data) async -> MacFreshnessFinishDisposition {
+            precondition(active == lease && finalObservation.lease == lease && inLease == 2)
+            precondition(finalRecord.pending == nil && finalRecord.current.peers == peers)
+            precondition(finalObservation.inventory.peers == peers && expectedSigner.count == 32)
+            precondition(!signedPublicResponse.isEmpty && signedPublicResponse.count <= 8192)
+            active = nil
+            finishes += 1
+            if cancelOnFinish {
+                cancelOnFinish = false
+                withUnsafeCurrentTask { $0?.cancel() }
+                return .ambiguous
+            }
+            if disposition == .delivered { wire = signedPublicResponse }
+            return disposition
         }
-        func release(lease: MacPeerMutationLease) async { releases += 1 }
+        func abortFreshness(lease: MacPeerMutationLease) async -> MacFreshnessAbortDisposition {
+            precondition(active == lease)
+            active = nil
+            aborts += 1
+            return drift ? .quarantined : .contained
+        }
     }
 }

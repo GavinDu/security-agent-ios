@@ -7,14 +7,20 @@ class MacFreshnessIssuerBoundaryTests(unittest.TestCase):
         src = (ROOT / "macos/AgentMac/MacEnrollmentFreshnessIssuer.swift").read_text()
         for token in ["owner.acquireFreshness(", "challenge: challenge", "MacEnrollmentReceiptEligibility.current(",
                       "response.grantBytes == eligible.grantBytes", "final == record",
-                      "owner.initialInventory(", "owner.release(", "readSigner(journal.serverPublicKey)",
+                      "owner.initialInventory(", "owner.finishFreshness(", "owner.abortFreshness(", "readSigner(journal.serverPublicKey)",
                       "EnrollmentFreshnessGrant.signingMessage(", "VerifiedEnrollmentReceiptPolicy.signingMessage("]:
             self.assertIn(token, src)
         self.assertNotIn("owner.acquire(", src)
         self.assertNotIn("owner.apply(", src)
         self.assertNotIn("coordinator.prepare(", src)
         self.assertEqual(src.count("readSigner(journal.serverPublicKey)"), 2)
-        self.assertLess(src.index("let response = await underLease"), src.index("await owner.release"))
+        self.assertNotIn("owner.release(", src)
+        self.assertNotIn("protocol MacEnrollmentFreshnessOwner: MacPeerMutationOwner", src)
+        self.assertIn("async -> MacFreshnessIssuanceResult", src)
+        self.assertLess(src.index("let prepared = await underLease"), src.index("await owner.finishFreshness"))
+        self.assertLess(src.index("await owner.abortFreshness"), src.index("await owner.finishFreshness"))
+        self.assertIn("return .finished(disposition)", src)
+        self.assertIn("signedPublicResponse: prepared.wire", src)
         for path in (ROOT / "macos/AgentMac").glob("*.swift"):
             if path.name != "MacEnrollmentFreshnessIssuer.swift":
                 self.assertNotIn("MacEnrollmentFreshnessIssuer(", path.read_text())
