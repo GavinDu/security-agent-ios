@@ -340,13 +340,16 @@ impl OwnerGate {
         };
         // An unavailable authoritative observation is an uncertain owner
         // state, not permission to accept another operation.
+        // Reserve a conservative state before calling untrusted-to-the-gate
+        // external I/O so an unwind during initial observation cannot leave
+        // the owner apparently healthy. Only a successful observation
+        // restores Idle for this single acquisition.
+        self.state = State::Quarantined;
         let initial = match backend.observe(&request, expires) {
             Ok(value) if nonzero(&value.signing_public_key) => value,
-            _ => {
-                self.state = State::Quarantined;
-                return FreshnessServiceResult::Quarantined;
-            }
+            _ => return FreshnessServiceResult::Quarantined,
         };
+        self.state = State::Idle;
         let transaction = match self.begin_freshness_transaction(authorized, initial.readback.clone()) {
             Ok(value) => value,
             Err(error) => return FreshnessServiceResult::Refused(error),
@@ -1008,6 +1011,7 @@ mod freshness_tests {
         response: Result<Vec<u8>, FreshnessBackendFailure>,
         calls: Vec<&'static str>,
         panic_on_sign: bool,
+        panic_on_initial: bool,
     }
 
     #[cfg(unix)]
@@ -1018,6 +1022,7 @@ mod freshness_tests {
             assert_eq!(request.nonce(), [5; 32]);
             if self.calls.is_empty() {
                 self.calls.push("initial");
+                if self.panic_on_initial { panic!("synthetic readback failure"); }
                 Ok(self.initial.clone())
             } else {
                 self.calls.push("final");
@@ -1040,7 +1045,7 @@ mod freshness_tests {
     fn service_fixture(evidence: FreshnessReadback) -> ServiceFixture {
         let initial = FreshnessObservation { readback: evidence, signing_public_key: [17; 32] };
         ServiceFixture { initial: initial.clone(), final_observation: Ok(initial),
-            response: Ok(b"public response".to_vec()), calls: vec![], panic_on_sign: false }
+            response: Ok(b"public response".to_vec()), calls: vec![], panic_on_sign: false, panic_on_initial: false }
     }
 
     #[cfg(unix)]
@@ -1116,21 +1121,24 @@ mod freshness_tests {
 
     #[cfg(unix)]
     #[test]
-    fn service_signer_unwind_closes_and_quarantines() {
+    fn service_backend_unwind_closes_and_quarantines() {
         use std::io::Read;
         let (request, evidence) = fixture();
-        let mut gate = OwnerGate::new([2; 16]).unwrap();
-        let mut backend = service_fixture(evidence.clone());
-        backend.panic_on_sign = true;
-        let (authorized, mut client) = service_socket(request, expiry());
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            gate.serve_freshness(authorized, &mut backend)
-        }));
-        assert!(result.is_err());
-        let mut bytes = Vec::new();
-        client.read_to_end(&mut bytes).unwrap();
-        assert!(bytes.is_empty());
-        assert!(matches!(gate.acquire_freshness_inner(request, evidence, expiry()), Err(GateError::Quarantined)));
+        for initial in [true, false] {
+            let mut gate = OwnerGate::new([2; 16]).unwrap();
+            let mut backend = service_fixture(evidence.clone());
+            backend.panic_on_initial = initial;
+            backend.panic_on_sign = !initial;
+            let (authorized, mut client) = service_socket(request, expiry());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                gate.serve_freshness(authorized, &mut backend)
+            }));
+            assert!(result.is_err());
+            let mut bytes = Vec::new();
+            client.read_to_end(&mut bytes).unwrap();
+            assert!(bytes.is_empty());
+            assert!(matches!(gate.acquire_freshness_inner(request, evidence.clone(), expiry()), Err(GateError::Quarantined)));
+        }
     }
 
 }

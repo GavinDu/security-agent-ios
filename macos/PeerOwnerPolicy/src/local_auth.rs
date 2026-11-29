@@ -384,4 +384,52 @@ mod freshness_auth_tests {
             FreshnessRequest::decode(&freshness::frame()).unwrap(), Duration::from_secs(5)).unwrap();
         assert!(matches!(authorize_freshness(reader, grant, Duration::from_secs(1)), Err(AuthError::UnsupportedPlatform)));
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn authorized_freshness_executes_on_original_darwin_connection() {
+        use crate::gate::{FreshnessBackend, FreshnessBackendFailure, FreshnessObservation,
+            FreshnessReadback, FreshnessServiceResult, OwnerGate};
+        use crate::{Peer, PublicRoster};
+        struct Backend(FreshnessObservation, usize);
+        impl FreshnessBackend for Backend {
+            fn observe(&mut self, request: &FreshnessRequest, _: Instant)
+                -> Result<FreshnessObservation, FreshnessBackendFailure>
+            {
+                assert_eq!(request.nonce(), [5; 32]);
+                self.1 += 1;
+                Ok(self.0.clone())
+            }
+            fn sign_and_verify(&mut self, request: &FreshnessRequest, observation: &FreshnessObservation,
+                _: Instant) -> Result<Vec<u8>, FreshnessBackendFailure>
+            {
+                assert_eq!(self.1, 1);
+                assert_eq!(request.nonce(), [5; 32]);
+                assert!(*observation == self.0);
+                // Synthetic public payload; this test proves transport and
+                // ordering, not a real signature or remote authorization.
+                Ok(b"ok".to_vec())
+            }
+        }
+        let (reader, mut client) = UnixStream::pair().unwrap();
+        let frame = freshness::frame();
+        let request = FreshnessRequest::decode(&frame).unwrap();
+        let grant = LocalFreshnessGrant::from_trusted_approval(peer_identity(&reader).unwrap(), request,
+            Duration::from_secs(5)).unwrap();
+        client.write_all(&frame).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let authorized = authorize_freshness(reader, grant, Duration::from_secs(2)).unwrap();
+        let prior = PublicRoster::new([42; 32], [2; 16], [3; 16], 7,
+            vec![Peer::new([8; 32], 2).unwrap()]).unwrap();
+        let current = PublicRoster::new([42; 32], [2; 16], [3; 16], 8,
+            vec![Peer::new([8; 32], 2).unwrap(), Peer::new([9; 32], 3).unwrap()]).unwrap();
+        let mut backend = Backend(FreshnessObservation { readback: FreshnessReadback {
+            prior, current, request_id: [1; 16], transaction: [4; 16], slot: 3, pending: false },
+            signing_public_key: [17; 32] }, 0);
+        let mut gate = OwnerGate::new([2; 16]).unwrap();
+        assert_eq!(gate.serve_freshness(authorized, &mut backend), FreshnessServiceResult::Delivered);
+        assert_eq!(backend.1, 2);
+        assert_eq!(crate::stream::read_freshness_response(client, Duration::from_secs(2)), Ok(b"ok".to_vec()));
+    }
+
 }
