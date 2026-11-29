@@ -118,4 +118,56 @@ final class EnrollmentReceiptFreshnessTests: XCTestCase {
             } catch { XCTAssertEqual(error as? EnrollmentReceiptFreshnessSession.Failure, .wrongGrant) }
         }
     }
+
+    func testBoundedWireRoundTripAndMalformedConsumesChallenge() async throws {
+        let first = try session()
+        let good = try response(await first.challenge)
+        let wire = try XCTUnwrap(EnrollmentFreshnessResponseWire(grantBytes: good.grant,
+            grantSignature: good.grantSignature, receiptBytes: good.receipt,
+            receiptSignature: good.receiptSignature).canonicalBytes())
+        let verified = try await first.verifyWire(wire, readPersistedPin: { self.pin })
+        XCTAssertEqual(verified.serverPublicKey, server)
+        for mode in 0..<5 {
+            let next = try session()
+            let signed = try response(await next.challenge)
+            let canonical = try XCTUnwrap(EnrollmentFreshnessResponseWire(grantBytes: signed.grant,
+                grantSignature: signed.grantSignature, receiptBytes: signed.receipt,
+                receiptSignature: signed.receiptSignature).canonicalBytes())
+            var bad = canonical
+            switch mode {
+            case 0: bad = Data(repeating: 0, count: 8193)
+            case 1: bad = Data(canonical.dropLast())
+            case 2: bad = Data(" ".utf8) + canonical
+            case 3:
+                var object = try XCTUnwrap(JSONSerialization.jsonObject(with: canonical) as? [String: Any])
+                object["signingPublicKey"] = pin.base64EncodedString()
+                bad = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+            default:
+                bad = Data(("{\"version\":1," + String(decoding: canonical.dropFirst(), as: UTF8.self)).utf8)
+            }
+            do {
+                _ = try await next.verifyWire(bad, readPersistedPin: {
+                    XCTFail("malformed wire reached pin lookup"); return self.pin
+                })
+                XCTFail("malformed response accepted")
+            } catch { XCTAssertEqual(error as? EnrollmentReceiptFreshnessSession.Failure, .wrongGrant) }
+            do { _ = try await next.verifyWire(canonical, readPersistedPin: { self.pin }); XCTFail("retry") }
+            catch { XCTAssertEqual(error as? EnrollmentReceiptFreshnessSession.Failure, .spent) }
+        }
+    }
+
+    func testWireRejectsMixedSignedTransactionAndShortSignature() async throws {
+        let next = try session()
+        let challenge = await next.challenge
+        let a = try response(challenge)
+        let b = try response(challenge)
+        XCTAssertNil(EnrollmentFreshnessResponseWire(grantBytes: a.grant,
+            grantSignature: Data(a.grantSignature.dropLast()), receiptBytes: a.receipt,
+            receiptSignature: a.receiptSignature).canonicalBytes())
+        let mixed = try XCTUnwrap(EnrollmentFreshnessResponseWire(grantBytes: a.grant,
+            grantSignature: a.grantSignature, receiptBytes: b.receipt,
+            receiptSignature: b.receiptSignature).canonicalBytes())
+        do { _ = try await next.verifyWire(mixed, readPersistedPin: { self.pin }); XCTFail("mixed transaction") }
+        catch { XCTAssertEqual(error as? VerifiedEnrollmentReceiptPolicy.ClaimError, .wrongContext) }
+    }
 }
