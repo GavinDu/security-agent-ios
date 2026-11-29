@@ -30,6 +30,24 @@ impl FreshnessRequest {
         Ok(Self { original, nonce })
     }
 
+    /// Canonical public copy of the already decoded frame for a trusted
+    /// owner callback. Because decoding rejects every noncanonical field,
+    /// this round-trips the exact admitted bytes. It conveys no authority
+    /// by itself; only the authorized transaction may supply this to Swift.
+    pub fn canonical_frame(&self) -> [u8; FRESHNESS_FRAME_LEN] {
+        let mut bytes = [0; FRESHNESS_FRAME_LEN];
+        bytes[..8].copy_from_slice(b"SAPF\x01\x01\x00\x00");
+        bytes[8..24].copy_from_slice(&self.original.request_id());
+        bytes[24..40].copy_from_slice(&self.original.generation());
+        bytes[40..56].copy_from_slice(&self.original.epoch());
+        bytes[56..64].copy_from_slice(&self.original.revision().to_be_bytes());
+        bytes[64..96].copy_from_slice(&self.original.server());
+        bytes[96..128].copy_from_slice(&self.original.client());
+        // Enrollment slot is zero; mutation frames cannot be decoded here.
+        bytes[FRAME_LEN..].copy_from_slice(&self.nonce);
+        bytes
+    }
+
     pub fn original(&self) -> &UntrustedRequest { &self.original }
     pub fn nonce(&self) -> [u8; 32] { self.nonce }
 }
@@ -58,6 +76,7 @@ mod tests {
     fn separate_exact_frame_and_nonzero_nonce() {
         let bytes = frame();
         let request = FreshnessRequest::decode(&bytes).unwrap();
+        assert_eq!(request.canonical_frame(), bytes);
         assert_eq!(request.nonce(), [5; 32]);
         assert_eq!(request.original().revision(), 7);
         assert!(UntrustedRequest::decode(&bytes[..FRAME_LEN]).is_err());
@@ -83,6 +102,7 @@ mod tests {
         let bytes: Vec<u8> = (0..hex.len()).step_by(2)
             .map(|i| u8::from_str_radix(&hex[i..i+2], 16).unwrap()).collect();
         let request = FreshnessRequest::decode(&bytes).unwrap();
+        assert_eq!(request.canonical_frame().as_slice(), bytes.as_slice());
         assert_eq!(request.original().request_id(), std::array::from_fn(|i| i as u8 + 1));
         assert_eq!(request.original().generation(), std::array::from_fn(|i| i as u8 + 17));
         assert_eq!(request.original().epoch(), std::array::from_fn(|i| i as u8 + 33));
