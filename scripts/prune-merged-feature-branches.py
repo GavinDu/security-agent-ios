@@ -25,6 +25,7 @@ CANDIDATES = (
     ("feature/mac-enrollment-freshness-issuer", 251),
     ("feature/lease-bound-enrollment-receipt", 248),
     ("feature/psk-stage-recovery-gate", 261),
+    ("feature/psk-confidential-envelope", 268),
     ("feature/enrollment-signing-pin", 247),  # fast-forward reuse after #245 merged
     ("feature/verified-enrollment-receipt-claim", 244),
     ("feature/swift-rust-owner-request-vectors", 243),
