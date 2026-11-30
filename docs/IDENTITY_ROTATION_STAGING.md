@@ -135,3 +135,26 @@ This is cooperative exclusion for existing write paths, not proof of signed
 App Group permissions, OS terminal session drain, remote authorization or
 full asynchronous credential transaction ownership. Signed #263 remains
 deferred. No live credential activation or revocation.
+
+
+## Retired native shutdown barrier
+
+The transport keeps its credential lifetime lock after logical teardown
+when an already submitted network-settings callback or the exact UDP
+connection cancellation acknowledgement remains outstanding. Callback
+handling settles its own barrier before the epoch guard; stale callbacks
+cannot touch the current engine or release another session's descriptor.
+The barrier retains the exact connection and itself while retired with
+unresolved native work; no timeout releases it. Provider stop completion
+is not held hostage by missing callbacks, but cooperating credential writes
+and new starts remain blocked in that process until acknowledgement or
+process exit. A missing callback may require restarting the extension.
+The epoch is invalidated and Rust codec destroyed before retirement.
+
+Native Mac UDP cancellation smoke and iOS real-descriptor unit tests
+exercise exact acknowledgement, wrong object, duplicate/late callbacks,
+and retention beyond transport ownership. This does NOT prove packetFlow
+read completion, remote delivery, route removal, terminal OS VPN status or
+signed App Group behavior. The credential owner still requires independent
+terminal native stop/readback and signed acceptance #263/#217. No live
+credential mutation or activation is introduced.

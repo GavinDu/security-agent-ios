@@ -501,6 +501,14 @@ jobs:
           swiftc -swift-version 5 -o "$RUNNER_TEMP/credential-lifetime-tests" \
             Shared/CredentialLifetimeLease.swift Tests/build/credential_lifetime_lease_smoke.swift
           "$RUNNER_TEMP/credential-lifetime-tests"
+      - name: Execute credential shutdown barrier native UDP cancellation
+        shell: bash
+        run: |
+          set -euo pipefail
+          swiftc -swift-version 5 -o "$RUNNER_TEMP/credential-shutdown-tests" \
+            Shared/CredentialLifetimeLease.swift Shared/CredentialShutdownBarrier.swift \
+            Tests/build/credential_shutdown_barrier_smoke.swift
+          "$RUNNER_TEMP/credential-shutdown-tests"
       - name: Generate clean macOS project
         shell: bash
         run: |

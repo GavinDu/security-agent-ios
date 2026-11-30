@@ -128,3 +128,19 @@ class IdentityRotationStageBoundaryTests(unittest.TestCase):
         lock = (ROOT / "Shared/CredentialLifetimeLease.swift").read_text()
         self.assertIn("guard flock(fd, LOCK_EX | LOCK_NB) == 0", lock)
         self.assertNotIn("guard Darwin.flock(", lock)
+
+    def test_shutdown_retains_lease_until_exact_native_acknowledgements(self):
+        transport = (ROOT / "ios/PacketTunnel/BoringTunTransport.swift").read_text()
+        settings = transport.split("guard let drain = credentialLease, drain.beginSettings()", 1)[1].split("private func armStartupDeadline", 1)[0]
+        self.assertLess(settings.index("drain.settingsCompleted()"), settings.index("self.lifecycle.matches(epoch)"))
+        connection = transport.split("guard let drain = credentialLease, drain.beginConnection(connection)", 1)[1].split("private func connectionChanged", 1)[0]
+        self.assertLess(connection.index("drain.connectionCancelled(connection)"), connection.index("self.lifecycle.matches(epoch)"))
+        teardown = transport.split("private func teardown()", 1)[1]
+        self.assertNotIn("udp?.stateUpdateHandler = nil", teardown)
+        self.assertLess(teardown.index("codec = nil"), teardown.index("credentialLease?.retire()"))
+        self.assertLess(teardown.index("credentialLease?.retire()"), teardown.index("credentialLease = nil"))
+        barrier = (ROOT / "Shared/CredentialShutdownBarrier.swift").read_text()
+        self.assertIn("guard connection === exact", barrier)
+        self.assertIn("quarantine = self", barrier)
+        self.assertIn("guard retired, !settingsPending, connection == nil", barrier)
+        self.assertIn("lease = nil", barrier)
