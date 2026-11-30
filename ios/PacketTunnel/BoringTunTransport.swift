@@ -154,7 +154,7 @@ final class BoringTunTransport {
             provider.setTunnelNetworkSettings(settings) { [weak self, drain] error in
                 callbackQueue.async {
                     // A retired epoch may settle only its own barrier.
-                    drain.settingsCompleted()
+                    guard drain.settingsCompleted() else { return }
                     guard let self, self.active,
                           self.lifecycle.matches(epoch) else { return }
                     if let error {

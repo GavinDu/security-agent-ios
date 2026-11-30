@@ -25,10 +25,12 @@ final class CredentialShutdownBarrier {
         return true
     }
 
-    func settingsCompleted() {
-        guard settingsPending else { return }
+    @discardableResult
+    func settingsCompleted() -> Bool {
+        guard settingsPending else { return false }
         settingsPending = false
         releaseIfSettled()
+        return true
     }
 
     func beginConnection(_ exact: AnyObject) -> Bool {
