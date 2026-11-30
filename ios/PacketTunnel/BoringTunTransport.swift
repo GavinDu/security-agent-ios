@@ -10,7 +10,7 @@ final class BoringTunTransport {
     private weak var provider: NEPacketTunnelProvider?
     private var codec: BoringTunCodec?
     // Queue-confined and retained across DNS, route setup and engine I/O.
-    private var credentialLease: CredentialLifetimeLease?
+    private var credentialLease: CredentialShutdownBarrier?
     private let dnsResolver = AsyncUnderlayDNSResolver.shared
     // The DNS worker may outlive an aborted startup. Cancel callback
     // delivery on teardown; the singleton still owns its blocked worker.
@@ -47,7 +47,7 @@ final class BoringTunTransport {
             self.armStartupDeadline(epoch: epoch)
             do {
                 let validated = try profile.validated()
-                self.credentialLease = try SharedKeychain.acquireCredentialLifetimeLease()
+                self.credentialLease = try CredentialShutdownBarrier(lease: SharedKeychain.acquireCredentialLifetimeLease())
                 try SharedKeychain.requireCredentialStartupClear()
                 // Enforce inside the extension, including already-persisted
                 // full profiles; never install unproven 0/0 and ::/0 routes.
@@ -147,8 +147,14 @@ final class BoringTunTransport {
                 throw AgentConfigurationError.unsafeUnderlayEndpoint
             }
             let settings = try networkSettings(profile: profile, remoteHost: pinnedHost)
-            provider.setTunnelNetworkSettings(settings) { [weak self] error in
-                self?.queue.async {
+            guard let drain = credentialLease, drain.beginSettings() else {
+                throw BoringTunError.stopped
+            }
+            let callbackQueue = queue
+            provider.setTunnelNetworkSettings(settings) { [weak self, drain] error in
+                callbackQueue.async {
+                    // A retired epoch may settle only its own barrier.
+                    guard drain.settingsCompleted() else { return }
                     guard let self, self.active,
                           self.lifecycle.matches(epoch) else { return }
                     if let error {
@@ -222,9 +228,20 @@ final class BoringTunTransport {
         guard active else { return }
         let epoch = lifecycle.current
         let connection = NWConnection(host: host, port: port, using: .udp)
+        guard let drain = credentialLease, drain.beginConnection(connection) else {
+            fail(BoringTunError.stopped)
+            return
+        }
         udp = connection
-        connection.stateUpdateHandler = { [weak self] state in
-            self?.queue.async { [weak self] in
+        let callbackQueue = queue
+        connection.stateUpdateHandler = { [weak self, weak connection, drain] state in
+            callbackQueue.async { [weak self, weak connection] in
+                // Do not discard the terminal acknowledgement just because
+                // the old transport is inactive or no longer retained.
+                if case .cancelled = state, let connection {
+                    drain.connectionCancelled(connection)
+                    connection.stateUpdateHandler = nil
+                }
                 guard let self, self.active,
                       self.lifecycle.matches(epoch) else { return }
                 self.connectionChanged(state)
@@ -577,16 +594,18 @@ final class BoringTunTransport {
         startupDeadline?.cancel()
         startupDeadline = nil
         cancelPathWaitDeadline()
-        udp?.stateUpdateHandler = nil
+        // Keep the original handler installed until the exact connection
+        // acknowledges cancellation. Its old epoch cannot touch Rust.
         udp?.cancel()
         udp = nil
         readingPackets = false
         receivingDatagram = false
         pendingSends = 0
         codec = nil
-        // Release only after epoch invalidation, callback cancellation and
-        // codec destruction. OS cancellation is not proof of drain; the
-        // future owner still needs terminal stop/readback before mutation.
+        // The retired barrier retains its exact native owners and lease
+        // until settings completion and UDP cancellation acknowledgement.
+        // Provider stop may complete now; no timeout releases the barrier.
+        credentialLease?.retire()
         credentialLease = nil
     }
 
