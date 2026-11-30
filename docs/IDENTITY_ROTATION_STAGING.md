@@ -158,3 +158,7 @@ read completion, remote delivery, route removal, terminal OS VPN status or
 signed App Group behavior. The credential owner still requires independent
 terminal native stop/readback and signed acceptance #263/#217. No live
 credential mutation or activation is introduced.
+
+## Bounded enrollment response stream
+
+The one-shot freshness actor consumes before sending the challenge, reads a four-byte big-endian length in bounded chunks, rejects zero or lengths above 8192 before accumulating payload, reads exactly that payload and requires actual EOF before verifying both signatures and rereading the independently stored pin. Every callback receives the same absolute monotonic deadline; transport failure or cancellation spends the attempt. The trusted adapter must enforce bounded I/O and cancellation itself; an uncooperative suspended callback is not preempted by this actor. No real remote endpoint, client authentication, durable enrollment claim activation, or transport authorization is provided by this component. The Keychain wrapper rechecks local state through the existing freshness pin policy. No live caller until #20/#27 production authorization and transport are implemented.

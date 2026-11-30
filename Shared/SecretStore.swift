@@ -260,6 +260,19 @@ enum SharedKeychain {
         })
     }
 
+    /// Future trusted transport owner. The local one-shot actor owns the
+    /// challenge and deadline, not the transport. Recheck actual local pin,
+    /// profile and identity during final verification. No production caller.
+    static func verifyFreshEnrollmentStream(session: EnrollmentReceiptFreshnessSession,
+        send: @Sendable (EnrollmentReceiptFreshnessSession.Challenge, ContinuousClock.Instant) async throws -> Void,
+        read: @Sendable (Int, ContinuousClock.Instant) async throws -> Data?)
+        async throws -> VerifiedEnrollmentReceiptPolicy.Verified {
+        let challenge = await session.challenge
+        return try await session.verifyStream(send: send, read: read, readPersistedPin: {
+            try freshnessPin(server: challenge.serverPublicKey, client: challenge.clientPublicKey)
+        })
+    }
+
     /// Future authenticated client transaction owner only. No UI or tunnel
     /// caller. The independently pinned signing identity and expected
     /// receipt context must already have been established out of band.

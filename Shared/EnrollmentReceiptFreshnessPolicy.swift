@@ -175,6 +175,56 @@ actor EnrollmentReceiptFreshnessSession {
             readPersistedPin: readPersistedPin)
     }
 
+    /// Future independently authenticated transport owner only. Consumes
+    /// before sending or reading, including transport failure. The owner
+    /// must enforce the supplied absolute deadline and cancel its I/O.
+    /// nil is actual EOF, never a temporary absence of bytes. No retry,
+    /// remote endpoint discovery, or authorization is created here.
+    func verifyStream(
+        send: @Sendable (Challenge, ContinuousClock.Instant) async throws -> Void,
+        read: @Sendable (Int, ContinuousClock.Instant) async throws -> Data?,
+        readPersistedPin: () throws -> Data
+    ) async throws -> VerifiedEnrollmentReceiptPolicy.Verified {
+        try consume()
+        try await send(challenge, deadline)
+        try checkStreamTime()
+        var prefix = Data()
+        while prefix.count < 4 {
+            prefix.append(try await readExactChunk(maximum: 4 - prefix.count, read: read))
+        }
+        let count = prefix.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        guard count > 0, count <= UInt32(EnrollmentFreshnessResponseWire.maxBytes)
+            else { throw Failure.wrongGrant }
+        var payload = Data()
+        while payload.count < Int(count) {
+            payload.append(try await readExactChunk(maximum: Int(count) - payload.count, read: read))
+        }
+        // A valid prefix and payload alone are insufficient: reject any
+        // trailing byte, empty non-EOF read or transport failure.
+        try checkStreamTime()
+        let trailing = try await read(1, deadline)
+        try checkStreamTime()
+        guard trailing == nil,
+              let wire = EnrollmentFreshnessResponseWire.parse(payload)
+              else { throw Failure.wrongGrant }
+        return try verifyConsumed(grantBytes: wire.grantBytes, grantSignature: wire.grantSignature,
+            receiptBytes: wire.receiptBytes, receiptSignature: wire.receiptSignature,
+            readPersistedPin: readPersistedPin)
+    }
+
+    private func checkStreamTime() throws {
+        guard now() < deadline, !Task.isCancelled else { throw Failure.expired }
+    }
+
+    private func readExactChunk(maximum: Int,
+        read: @Sendable (Int, ContinuousClock.Instant) async throws -> Data?) async throws -> Data {
+        try checkStreamTime()
+        let chunk = try await read(maximum, deadline)
+        try checkStreamTime()
+        guard let chunk, !chunk.isEmpty, chunk.count <= maximum else { throw Failure.wrongGrant }
+        return chunk
+    }
+
     private func consume() throws {
         guard !spent else { throw Failure.spent }
         spent = true
