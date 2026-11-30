@@ -102,3 +102,15 @@ writers are not yet covered; candidate handshake/cutover and remote daemon
 owner are not implemented. Cancellation of OS I/O is not terminal drain
 proof: the real owner must explicitly stop and verify old-session terminal
 state before dispatch or credential mutation. Signed #263 remains deferred.
+
+### Remaining Keychain insert paths
+
+Missing-identity creation now acquires the same lease before rechecking the
+store, generating or inserting; existing validated identity reads remain
+read-only and do not contend. Missing identity with pending credential
+records or existing PSK state fails closed instead of minting a replacement.
+Enrollment signer-pin installation and receipt claim take the same lease
+for their entire synchronous write/readback. Both and the read-only freshness
+pin gate exclude a pending rotation intent even when its stage is missing.
+The lock remains cooperative; ordinary profile/preferences writers and the
+terminal OS session barrier are still separate requirements.

@@ -104,3 +104,27 @@ class IdentityRotationStageBoundaryTests(unittest.TestCase):
             self.assertIn(token, lock)
         self.assertNotIn("unlink(", lock)
         self.assertIn("credential_lifetime_lease_smoke.swift", (ROOT / ".github/workflows/validate.yml").read_text())
+
+    def test_all_current_identity_pin_and_claim_inserts_are_excluded(self):
+        source = (ROOT / "Shared/SecretStore.swift").read_text()
+        identity = source.split("static func createIdentityIfNeeded()", 1)[1].split("static func publicKeyBase64()", 1)[0]
+        lease = identity.index("acquireCredentialLifetimeLease()")
+        self.assertLess(identity.index("return existing"), lease)
+        self.assertIn("if let existing = try read(identityAccount)", identity[lease:])
+        self.assertLess(lease, identity.index("requireCredentialStartupClear()"))
+        self.assertLess(identity.index("requireCredentialStartupClear()"), identity.index("Curve25519.KeyAgreement.PrivateKey()"))
+        self.assertIn("read(boundPSKAccount) == nil", identity[lease:])
+        self.assertIn("defer { withExtendedLifetime(lease) {} }", identity)
+        for name, end in (
+            ("installEnrollmentSigningPin", "private static func existingEnrollmentSigningPin"),
+            ("claimVerifiedEnrollmentReceipt", "static func acquireCredentialLifetimeLease"),
+        ):
+            body = source.split("static func " + name, 1)[1].split(end, 1)[0]
+            self.assertLess(body.index("acquireCredentialLifetimeLease()"), body.index("SecItemAdd("))
+            self.assertIn("defer { withExtendedLifetime(lease) {} }", body)
+            self.assertIn("read(rotationIntentAccount) == nil", body)
+        freshness = source.split("private static func freshnessPin", 1)[1].split("static func beginEnrollmentFreshness", 1)[0]
+        self.assertIn("read(rotationIntentAccount) == nil", freshness)
+        lock = (ROOT / "Shared/CredentialLifetimeLease.swift").read_text()
+        self.assertIn("guard flock(fd, LOCK_EX | LOCK_NB) == 0", lock)
+        self.assertNotIn("guard Darwin.flock(", lock)
