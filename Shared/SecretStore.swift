@@ -86,7 +86,7 @@ enum SharedKeychain {
         // case, acquire before re-reading or generating; a racing winner
         // must be validated, not replaced. Never mint a replacement while
         // an unresolved credential transaction or PSK record exists.
-        let lease = try acquireCredentialLifetimeLease()
+        let lease = try acquireCredentialMutationLease()
         defer { withExtendedLifetime(lease) {} }
         if let existing = try read(identityAccount) {
             guard WireGuardPrivateIdentityPolicy.accepts(existing) else {
@@ -167,7 +167,7 @@ enum SharedKeychain {
     /// Future trusted UI only, under the cross-store pairing transaction
     /// lease. Never call from QR import or automatically from a receipt.
     static func installEnrollmentSigningPin(_ confirmed: EnrollmentSigningPinPolicy.Confirmed) throws {
-        let lease = try acquireCredentialLifetimeLease()
+        let lease = try acquireCredentialMutationLease()
         defer { withExtendedLifetime(lease) {} }
         let account = try enrollmentPinAccount(confirmed.serverPublicKey)
         try EnrollmentSigningPinPolicy.install(confirmed, verifyLocalState: {
@@ -267,7 +267,7 @@ enum SharedKeychain {
     /// this is not a native preferences commit or permission to start VPN.
     static func claimVerifiedEnrollmentReceipt(_ verified: VerifiedEnrollmentReceiptPolicy.Verified)
         throws -> VerifiedEnrollmentReceiptPolicy.Claim {
-        let lease = try acquireCredentialLifetimeLease()
+        let lease = try acquireCredentialMutationLease()
         defer { withExtendedLifetime(lease) {} }
         let account = "wireguard.enrollment.claim.v1." + verified.requestID.uuidString.lowercased()
         return try VerifiedEnrollmentReceiptPolicy.claim(verified, verifyLocalState: {
@@ -313,6 +313,14 @@ enum SharedKeychain {
     static func acquireCredentialLifetimeLease() throws -> CredentialLifetimeLease {
         try CredentialLifetimeLease.acquire(in: FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: AgentConstants.appGroup))
+    }
+
+    /// Exclude native preference writers and any interrupted OS write.
+    private static func acquireCredentialMutationLease() throws -> [CredentialLifetimeLease] {
+        let journal = SharedPreferenceWriteJournal.current
+        return try CredentialLifetimeLease.acquireMutation(in: journal.directory) {
+            guard journal.state == .clear else { throw AgentConfigurationError.preferenceRecoveryRequired }
+        }
     }
 
     /// Presence-only query for rotation records. Do not return candidate
@@ -389,7 +397,7 @@ enum SharedKeychain {
     static func stageInitialPreSharedKey(serverPublicKey: String,
                                         requirement: PeerPSKRequirement,
                                         secret: Data) throws -> PeerPSKBindingPolicy.StageReceipt {
-        let lease = try acquireCredentialLifetimeLease()
+        let lease = try acquireCredentialMutationLease()
         defer { withExtendedLifetime(lease) {} }
         return try PeerPSKBindingPolicy.stageInitial(serverPublicKey: serverPublicKey,
             requirement: requirement, secret: secret,
@@ -447,7 +455,7 @@ enum SharedKeychain {
     /// No dispatch or activation follows from successful local persistence.
     static func persistRotationIntent(_ intent: IdentityRotationIntentPolicy.Intent)
         throws -> IdentityRotationIntentPolicy.Intent {
-        let lease = try acquireCredentialLifetimeLease()
+        let lease = try acquireCredentialMutationLease()
         defer { withExtendedLifetime(lease) {} }
         return try IdentityRotationIntentPolicy.persist(intent,
             readIntent: { try read(rotationIntentAccount) },
@@ -482,7 +490,7 @@ enum SharedKeychain {
     /// or discarded until the authenticated rotation protocol is implemented.
     static func stageRotationCandidate(binding: IdentityRotationStagePolicy.Binding)
         throws -> IdentityRotationStagePolicy.Receipt {
-        let lease = try acquireCredentialLifetimeLease()
+        let lease = try acquireCredentialMutationLease()
         defer { withExtendedLifetime(lease) {} }
         func publicKey(_ secret: Data) throws -> String {
             try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: secret)

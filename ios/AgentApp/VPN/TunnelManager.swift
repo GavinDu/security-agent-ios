@@ -12,6 +12,22 @@ final class TunnelManager: NSObject, ObservableObject {
     private let profileSave: ProfileSaveSequencer
     private var requestedManualRecovery: UUID?
     private var preferenceJournal: PreferenceWriteJournal { nativeIO.journal() }
+    // Main-queue confined; a UI deadline is not terminal native completion.
+    private var preferenceLease: (token: UUID, handles: [CredentialLifetimeLease])?
+
+    private func releasePreferenceLease(_ token: UUID) {
+        guard preferenceLease?.token == token else { return }
+        preferenceLease = nil
+    }
+
+    private func acquirePreferenceLease(requireLifetime: Bool) throws -> [CredentialLifetimeLease] {
+        guard preferenceLease == nil else { throw CredentialLifetimeLease.Failure.busy }
+        let directory = preferenceJournal.directory
+        if requireLifetime {
+            return try CredentialLifetimeLease.acquireMutation(in: directory) {}
+        }
+        return [try CredentialLifetimeLease.acquire(in: directory, domain: .preferenceWrite)]
+    }
     var needsPreferenceRecovery: Bool {
         preferenceJournal.state != .clear && !profileSave.isBusy && !legacyOnDemandDisableInFlight
     }
@@ -187,6 +203,8 @@ final class TunnelManager: NSObject, ObservableObject {
             return
         }
         do {
+            let handles = try acquirePreferenceLease(requireLifetime: true)
+            defer { withExtendedLifetime(handles) {} }
             try preferenceJournal.finish(token)
             pendingPreferenceRollback = nil
             errorMessage = "Interrupted update cleared. Re-pair your Mac and connect manually."
@@ -196,6 +214,7 @@ final class TunnelManager: NSObject, ObservableObject {
     }
 
     private func finishPreferenceJournal(_ token: UUID) -> Bool {
+        defer { releasePreferenceLease(token) }
         do { try preferenceJournal.finish(token); return true }
         catch {
             errorMessage = AgentConfigurationError.preferenceRecoveryRequired.localizedDescription
@@ -335,8 +354,13 @@ final class TunnelManager: NSObject, ObservableObject {
               !legacyOnDemandDisableInFlight, !profileSave.isBusy,
               nativeInventoryTrust.permitsMutation, preferenceJournal.state == .clear else { return }
         let journalToken: UUID
-        do { journalToken = try preferenceJournal.begin() }
-        catch { errorMessage = AgentConfigurationError.preferenceRecoveryRequired.localizedDescription; return }
+        do {
+            // Safety-only opt-out may coexist with a running lifetime
+            // holder, but never with a credential mutation.
+            let handles = try acquirePreferenceLease(requireLifetime: false)
+            journalToken = try preferenceJournal.begin()
+            preferenceLease = (journalToken, handles)
+        } catch { errorMessage = AgentConfigurationError.preferenceRecoveryRequired.localizedDescription; return }
         // A previous loadAll callback cannot overwrite the native manager
         // while we mutate on-demand preferences.
         preferenceReloadGate.invalidate()
@@ -417,6 +441,11 @@ final class TunnelManager: NSObject, ObservableObject {
         }
         // An ordinary save cannot downgrade a committed PSK requirement,
         // even when the public profile is missing but native V3 remains.
+        let handles: [CredentialLifetimeLease]
+        do {
+            handles = try acquirePreferenceLease(requireLifetime: true)
+            try nativeIO.checkCredentialClear()
+        } catch { errorMessage = error.localizedDescription; return }
         let persistedPrior = nativeIO.loadProfile()
         let nativeMetadata = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
         let priorVerified: Bool
@@ -463,8 +492,10 @@ final class TunnelManager: NSObject, ObservableObject {
         let isCompensation = startingPreferenceRollback
         let rollbackPlan = capturePreferenceRollback(to: validated)
         let journalToken: UUID
-        do { journalToken = try preferenceJournal.begin() }
-        catch { errorMessage = AgentConfigurationError.preferenceRecoveryRequired.localizedDescription; return }
+        do {
+            journalToken = try preferenceJournal.begin()
+            preferenceLease = (journalToken, handles)
+        } catch { errorMessage = AgentConfigurationError.preferenceRecoveryRequired.localizedDescription; return }
 
         // Invalidate prior inventory trust and pending loadAll callbacks
         // before changing any native settings.
@@ -787,8 +818,13 @@ final class TunnelManager: NSObject, ObservableObject {
             return
         }
         let journalToken: UUID
-        do { journalToken = try preferenceJournal.begin() }
-        catch { errorMessage = AgentConfigurationError.preferenceRecoveryRequired.localizedDescription; return }
+        do {
+            // Safety-only opt-out may coexist with a running lifetime
+            // holder, but never with a credential mutation.
+            let handles = try acquirePreferenceLease(requireLifetime: false)
+            journalToken = try preferenceJournal.begin()
+            preferenceLease = (journalToken, handles)
+        } catch { errorMessage = AgentConfigurationError.preferenceRecoveryRequired.localizedDescription; return }
 
         explicitOptOutPrior = prior
         explicitOptOutInFlight = true
@@ -830,6 +866,7 @@ final class TunnelManager: NSObject, ObservableObject {
             nativeSettledAfterTimeout: { [weak self] in
                 // A late callback cannot prove the requested opt-out. Retain
                 // the durable marker and never replay the write or enable.
+                self?.releasePreferenceLease(journalToken)
                 self?.reload()
             },
             completed: { [weak self] result in
@@ -857,6 +894,9 @@ final class TunnelManager: NSObject, ObservableObject {
                     // or timed-out native result is not proof of unchanged
                     // preferences. Keep the marker across process restart.
                     self.errorMessage = "Could not verify that VPN auto-connect is disabled. Do not reconnect; check iOS VPN Settings and recover the interrupted update."
+                    if !self.profileSave.isAwaitingNativeCompletion {
+                        self.releasePreferenceLease(journalToken)
+                    }
                     self.remediateLegacyFullTunnel()
                     if !self.profileSave.isAwaitingNativeCompletion { self.reload() }
                 }

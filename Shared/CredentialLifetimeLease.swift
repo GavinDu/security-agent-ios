@@ -12,9 +12,12 @@ final class CredentialLifetimeLease {
     private init(descriptor: Int32) { self.descriptor = descriptor }
     deinit { _ = Darwin.close(descriptor) }
 
-    static func acquire(in directory: URL?) throws -> CredentialLifetimeLease {
+    enum Domain { case lifetime, preferenceWrite }
+
+    static func acquire(in directory: URL?, domain: Domain = .lifetime) throws -> CredentialLifetimeLease {
         guard let directory, directory.isFileURL else { throw Failure.unavailable }
-        let path = directory.appendingPathComponent("credential-lifetime-v1.lock", isDirectory: false).path
+        let name = domain == .lifetime ? "credential-lifetime-v1.lock" : "credential-preference-v1.lock"
+        let path = directory.appendingPathComponent(name, isDirectory: false).path
         // App Group path is supplied by the OS in production. Do not follow
         // a symlink at the lock name, truncate content, or expose the fd.
         let fd = Darwin.open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, mode_t(0o600))
@@ -46,4 +49,15 @@ final class CredentialLifetimeLease {
         transferred = true
         return CredentialLifetimeLease(descriptor: fd)
     }
+
+    /// Single acquisition order; neither lock waits. The caller retains
+    /// both descriptors through the entire cooperating mutation.
+    static func acquireMutation(in directory: URL?,
+                                verifyPreferenceClear: () throws -> Void) throws -> [CredentialLifetimeLease] {
+        let preference = try acquire(in: directory, domain: .preferenceWrite)
+        let lifetime = try acquire(in: directory)
+        try verifyPreferenceClear()
+        return [preference, lifetime]
+    }
+
 }

@@ -114,3 +114,24 @@ for their entire synchronous write/readback. Both and the read-only freshness
 pin gate exclude a pending rotation intent even when its stage is missing.
 The lock remains cooperative; ordinary profile/preferences writers and the
 terminal OS session barrier are still separate requirements.
+
+
+## Native preference writer exclusion
+
+Two stable lock names provide a single acquisition order: preference-write
+first, then credential lifetime. Every current Keychain insert holds both
+and requires the durable native preference journal to be clear. Ordinary
+profile save holds both before checking pending credentials or changing
+native/public state. The native callback owner retains the handles across
+save, reload and public readback; a UI timeout does not release them before
+terminal callback. Manual marker recovery also acquires both. The narrow
+legacy and explicit on-demand disable safety writes hold only the preference
+lock, so they can disable a live tunnel without changing its peer. They
+exclude credential mutation; an ambiguous opt-out retains the durable
+marker even after terminal callback releases the descriptor. Process death
+releases locks but not the journal, which blocks new credential mutation.
+
+This is cooperative exclusion for existing write paths, not proof of signed
+App Group permissions, OS terminal session drain, remote authorization or
+full asynchronous credential transaction ownership. Signed #263 remains
+deferred. No live credential activation or revocation.

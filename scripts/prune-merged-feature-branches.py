@@ -41,6 +41,7 @@ CANDIDATES = (
     ("feature/rotation-durable-intent", 267),
     ("feature/rotation-startup-containment", 269),
     ("feature/credential-lifetime-exclusion", 270),
+    ("feature/credential-preference-exclusion", 271),
     ("fix/verified-ancestry-branch-prune", 234),
     ("feature/psk-secret-staging", 232),
     ("feature/mutual-pairing-confirmation", 231),

@@ -92,7 +92,7 @@ class IdentityRotationStageBoundaryTests(unittest.TestCase):
             ("stageRotationCandidate", "recoverRotationCandidate"),
         ):
             body = source.split("static func " + name, 1)[1].split("static func " + end, 1)[0]
-            self.assertLess(body.index("acquireCredentialLifetimeLease()"), body.index("SecItemAdd"))
+            self.assertLess(body.index("acquireCredentialMutationLease()"), body.index("SecItemAdd"))
             self.assertIn("defer { withExtendedLifetime(lease) {} }", body)
         transport = (ROOT / "ios/PacketTunnel/BoringTunTransport.swift").read_text()
         self.assertLess(transport.index("self.credentialLease = try"), transport.index("requireCredentialStartupClear()"))
@@ -108,7 +108,7 @@ class IdentityRotationStageBoundaryTests(unittest.TestCase):
     def test_all_current_identity_pin_and_claim_inserts_are_excluded(self):
         source = (ROOT / "Shared/SecretStore.swift").read_text()
         identity = source.split("static func createIdentityIfNeeded()", 1)[1].split("static func publicKeyBase64()", 1)[0]
-        lease = identity.index("acquireCredentialLifetimeLease()")
+        lease = identity.index("acquireCredentialMutationLease()")
         self.assertLess(identity.index("return existing"), lease)
         self.assertIn("if let existing = try read(identityAccount)", identity[lease:])
         self.assertLess(lease, identity.index("requireCredentialStartupClear()"))
@@ -120,7 +120,7 @@ class IdentityRotationStageBoundaryTests(unittest.TestCase):
             ("claimVerifiedEnrollmentReceipt", "static func acquireCredentialLifetimeLease"),
         ):
             body = source.split("static func " + name, 1)[1].split(end, 1)[0]
-            self.assertLess(body.index("acquireCredentialLifetimeLease()"), body.index("SecItemAdd("))
+            self.assertLess(body.index("acquireCredentialMutationLease()"), body.index("SecItemAdd("))
             self.assertIn("defer { withExtendedLifetime(lease) {} }", body)
             self.assertIn("read(rotationIntentAccount) == nil", body)
         freshness = source.split("private static func freshnessPin", 1)[1].split("static func beginEnrollmentFreshness", 1)[0]
