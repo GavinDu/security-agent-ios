@@ -41,6 +41,7 @@ private final class FakeNativeVPN {
         io.loadProfile = { self.persisted }
         io.commitProfile = { self.persisted = $0; self.commits.append($0) }
         io.journal = { self.journal }
+        io.checkCredentialClear = {}
         io.schedule = { _, work in self.deadlines.append(work) }
         return io
     }
@@ -631,6 +632,53 @@ final class TunnelManagerNativeIntegrationTests: XCTestCase {
         XCTAssertEqual(fake.commits.count, 1)
         XCTAssertEqual(fake.starts, 0)
         XCTAssertEqual(fake.journal.state, .clear)
+    }
+
+
+    func testPreferenceLeaseSpansNativeSaveAndReload() throws {
+        let prior = profile()
+        let fake = try FakeNativeVPN(prior)
+        let tunnel = TunnelManager(nativeIO: fake.operations())
+        fake.inventories[0]([try fake.installed(prior)], nil)
+        awaitState("inventory") { tunnel.status == .disconnected }
+        var held: CredentialLifetimeLease? = try CredentialLifetimeLease.acquire(in: fake.directory)
+        tunnel.setOnDemand(true)
+        XCTAssertTrue(fake.saves.isEmpty)
+        XCTAssertEqual(fake.journal.state, .clear)
+        XCTAssertNotNil(held)
+        held = nil
+        tunnel.setOnDemand(true)
+        XCTAssertEqual(fake.saves.count, 1)
+        XCTAssertThrowsError(try CredentialLifetimeLease.acquireMutation(in: fake.directory) {})
+        fake.saves[0].1(nil)
+        awaitState("reload") { fake.reloads.count == 1 }
+        XCTAssertThrowsError(try CredentialLifetimeLease.acquireMutation(in: fake.directory) {})
+        fake.reloads[0].1(nil)
+        awaitState("commit") { tunnel.profile?.onDemand == true }
+        XCTAssertEqual(fake.journal.state, .clear)
+        let next = try CredentialLifetimeLease.acquireMutation(in: fake.directory) {}
+        withExtendedLifetime(next) {}
+    }
+
+    func testActiveSafetyOptOutDoesNotRequireLifetimeButExcludesCredentialWriter() throws {
+        let prior = profile(onDemand: true)
+        let fake = try FakeNativeVPN(prior)
+        fake.state = .connected
+        let tunnel = TunnelManager(nativeIO: fake.operations())
+        fake.inventories[0]([try fake.installed(prior)], nil)
+        awaitState("active inventory") { tunnel.status == .connected }
+        let active = try CredentialLifetimeLease.acquire(in: fake.directory)
+        defer { withExtendedLifetime(active) {} }
+        tunnel.setOnDemand(false)
+        XCTAssertEqual(fake.saves.count, 1)
+        XCTAssertThrowsError(try CredentialLifetimeLease.acquire(in: fake.directory, domain: .preferenceWrite))
+        fake.saves[0].1(nil)
+        awaitState("disable reload") { fake.reloads.count == 1 }
+        fake.reloads[0].1(nil)
+        awaitState("disable commit") { tunnel.profile?.onDemand == false }
+        let preference = try CredentialLifetimeLease.acquire(in: fake.directory, domain: .preferenceWrite)
+        withExtendedLifetime(preference) {}
+        XCTAssertEqual(fake.stops, 1)
     }
 
 }

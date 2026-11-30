@@ -27,3 +27,25 @@ class PreferenceJournalBoundaryTests(unittest.TestCase):
         self.assertIn("if let manualRecovery", APP)
 if __name__ == "__main__":
     unittest.main()
+
+
+class CredentialPreferenceExclusionTests(unittest.TestCase):
+    def test_all_native_writes_hold_preference_lease_and_normal_save_holds_lifetime(self):
+        for name, end, lifetime in (
+            ("private func remediateLegacyFullTunnel()", "func save(_ candidate:", "false"),
+            ("func save(_ candidate:", "func connect()", "true"),
+            ("private func disableVerifiedOnDemand()", "var canShowPrivateChat:", "false"),
+        ):
+            body = APP.split(name, 1)[1].split(end, 1)[0]
+            self.assertLess(body.index("acquirePreferenceLease(requireLifetime: " + lifetime + ")"), body.index("preferenceJournal.begin()"))
+            self.assertLess(body.index("preferenceLease = (journalToken, handles)"), body.index("nativeInventoryTrust.beginWrite()"))
+        self.assertIn("defer { releasePreferenceLease(token) }", APP)
+        self.assertIn("self?.releasePreferenceLease(journalToken)", APP)
+        source = (ROOT / "Shared/SecretStore.swift").read_text()
+        mutation = source.split("private static func acquireCredentialMutationLease()", 1)[1].split("private static func rotationRecordExists", 1)[0]
+        self.assertIn("CredentialLifetimeLease.acquireMutation", mutation)
+        self.assertIn("guard journal.state == .clear", mutation)
+        lock = (ROOT / "Shared/CredentialLifetimeLease.swift").read_text()
+        order = lock.split("static func acquireMutation", 1)[1]
+        self.assertLess(order.index("domain: .preferenceWrite"), order.index("let lifetime = try acquire"))
+        self.assertLess(order.index("let lifetime = try acquire"), order.index("try verifyPreferenceClear()"))
