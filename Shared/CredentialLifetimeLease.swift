@@ -35,7 +35,9 @@ final class CredentialLifetimeLease {
             return opened
         }
         let before = try checkedStat()
-        guard Darwin.flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+        // Use the same unqualified Darwin function as the roster journal;
+        // Darwin.flock resolves to the imported C struct on Apple Swift.
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
             if errno == EWOULDBLOCK || errno == EAGAIN { throw Failure.busy }
             throw Failure.unavailable
         }
