@@ -33,7 +33,13 @@ class WireGuardReceiveRearmBoundaryTests(unittest.TestCase):
         self.assertIn("fail(BoringTunError.networkPathRevalidationRequired)", TRANSPORT)
         self.assertIn("case .waiting:", TRANSPORT)
         self.assertIn("startPathWaitDeadlineIfNeeded()", TRANSPORT)
-        self.assertIn("cancelPathWaitDeadline()\n        udp?.stateUpdateHandler", TRANSPORT)
+        teardown = TRANSPORT.split("private func teardown()", 1)[1].split("func stop(", 1)[0]
+        self.assertLess(teardown.index("cancelPathWaitDeadline()"), teardown.index("udp?.cancel()"))
+        self.assertNotIn("udp?.stateUpdateHandler = nil", teardown)
+        handler = TRANSPORT.split("connection.stateUpdateHandler = {", 1)[1].split("connection.start(queue:", 1)[0]
+        self.assertLess(handler.index("if case .cancelled = state"), handler.index("drain.connectionCancelled(connection)"))
+        self.assertLess(handler.index("drain.connectionCancelled(connection)"), handler.index("connection.stateUpdateHandler = nil"))
+        self.assertLess(handler.index("connection.stateUpdateHandler = nil"), handler.index("self.lifecycle.matches(epoch)"))
         self.assertIn("receivedByteCount <= 0", POLICY)
 
     def test_real_swift_and_native_xctest_are_mandatory(self):
