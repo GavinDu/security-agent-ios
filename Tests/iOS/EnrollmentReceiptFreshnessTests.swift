@@ -294,4 +294,27 @@ final class EnrollmentReceiptFreshnessTests: XCTestCase {
         } catch EnrollmentReceiptFreshnessSession.Failure.spent {}
     }
 
+
+    func testStreamRejectsOverReturningReaderAndExpiredAttempt() async throws {
+        let first = try session()
+        do {
+            _ = try await first.verifyStream(send: { _, _ in },
+                read: { count, _ in Data(repeating: 1, count: count + 1) },
+                readPersistedPin: { XCTFail("over-return reached pin"); return self.pin })
+            XCTFail("over-return accepted")
+        } catch EnrollmentReceiptFreshnessSession.Failure.wrongGrant {}
+        // A past injected clock fails before any transport action.
+        let now = ContinuousClock().now
+        var reads = 0
+        let expired = try session(now: {
+            reads += 1
+            return reads == 1 ? now : now.advanced(by: .seconds(31))
+        })
+        do {
+            _ = try await expired.verifyStream(send: { _, _ in XCTFail("expired sent") },
+                read: { _, _ in XCTFail("expired read"); return nil }, readPersistedPin: { self.pin })
+            XCTFail("expired accepted")
+        } catch EnrollmentReceiptFreshnessSession.Failure.expired {}
+    }
+
 }

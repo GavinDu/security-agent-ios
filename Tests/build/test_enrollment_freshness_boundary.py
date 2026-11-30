@@ -17,3 +17,17 @@ class EnrollmentFreshnessBoundaryTests(unittest.TestCase):
         for path in (ROOT / "ios").rglob("*.swift"):
             self.assertNotIn("EnrollmentReceiptFreshnessSession(", path.read_text())
         self.assertTrue((ROOT / "Tests/iOS/EnrollmentReceiptFreshnessTests.swift").exists())
+
+    def test_stream_consumes_before_io_and_verifies_only_after_exact_eof(self):
+        src = (ROOT / "Shared/EnrollmentReceiptFreshnessPolicy.swift").read_text()
+        stream = src.split("func verifyStream(", 1)[1].split("private func consume()", 1)[0]
+        self.assertLess(stream.index("try consume()"), stream.index("try await send(challenge, deadline)"))
+        self.assertLess(stream.index("count <= UInt32(EnrollmentFreshnessResponseWire.maxBytes)"), stream.index("var payload = Data()"))
+        self.assertLess(stream.index("guard trailing == nil"), stream.index("return try verifyConsumed"))
+        self.assertIn("chunk.count <= maximum", stream)
+        self.assertIn("!chunk.isEmpty", stream)
+        self.assertIn("now() < deadline, !Task.isCancelled", stream)
+        store = (ROOT / "Shared/SecretStore.swift").read_text()
+        self.assertIn("session.verifyStream(send: send, read: read", store)
+        for path in (ROOT / "ios").rglob("*.swift"):
+            self.assertNotIn("verifyFreshEnrollmentStream(", path.read_text())
