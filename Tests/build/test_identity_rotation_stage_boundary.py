@@ -61,3 +61,25 @@ class IdentityRotationStageBoundaryTests(unittest.TestCase):
         for path in (ROOT / "ios").rglob("*.swift"):
             for name in ("persistRotationIntent(", "recoverRotationIntent("):
                 self.assertNotIn(name, path.read_text())
+
+    def test_ordinary_tunnel_checks_presence_before_codec_and_after_routes(self):
+        source = (ROOT / "Shared/SecretStore.swift").read_text()
+        presence = source.split("private static func rotationRecordExists", 1)[1].split("static func requireCredentialStartupClear", 1)[0]
+        self.assertIn("kSecReturnData as String] = false", presence)
+        self.assertIn("SecItemCopyMatching(q as CFDictionary, nil)", presence)
+        self.assertIn("case errSecItemNotFound: return false", presence)
+        self.assertIn("default: throw", presence)
+        gate = source.split("static func requireCredentialStartupClear", 1)[1].split("private static func pskStageExists", 1)[0]
+        for expected in ("rotationRecordExists(rotationStageAccount)", "rotationRecordExists(rotationIntentAccount)", "pskStageExists()"):
+            self.assertIn(expected, gate)
+        self.assertNotIn("read(rotationStageAccount)", gate)
+        transport = (ROOT / "ios/PacketTunnel/BoringTunTransport.swift").read_text()
+        token = "try SharedKeychain.requireCredentialStartupClear()"
+        self.assertEqual(transport.count(token), 4)
+        self.assertLess(transport.index(token), transport.index("self.dnsResolver.resolve("))
+        resolved = transport.split("private func startResolved(", 1)[1]
+        self.assertLess(resolved.index(token), resolved.index("SharedKeychain.existingIdentity()"))
+        self.assertIn(token, resolved.split("SharedKeychain.boundPreSharedKey(", 1)[1].split("codec = try BoringTunCodec(", 1)[0])
+        callback = resolved.split("provider.setTunnelNetworkSettings(settings)", 1)[1].split("self.connect(host:", 1)[0]
+        self.assertIn(token, callback)
+        self.assertIn("self.fail(error)", callback)
