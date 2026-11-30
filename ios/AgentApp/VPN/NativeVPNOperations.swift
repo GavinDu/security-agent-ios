@@ -23,6 +23,7 @@ struct NativeVPNOperations {
     var loadProfile: () -> ServerProfile? = { SharedProfileStore.load() }
     var commitProfile: (ServerProfile) throws -> Void = { try SharedProfileStore.save($0) }
     var journal: () -> PreferenceWriteJournal = { SharedPreferenceWriteJournal.current }
+    var checkCredentialClear: () throws -> Void = { try SharedKeychain.requireCredentialStartupClear() }
     var schedule: (TimeInterval, @escaping () -> Void) -> Void = { seconds, work in
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
     }
