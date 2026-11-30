@@ -203,4 +203,95 @@ final class EnrollmentReceiptFreshnessTests: XCTestCase {
             catch { XCTAssertEqual(error as? EnrollmentReceiptFreshnessSession.Failure, .spent) }
         }
     }
+
+    private actor ChunkReader {
+        var bytes: Data
+        let fragment: Int
+        var requested: [Int] = []
+        var deadlines: [ContinuousClock.Instant] = []
+        init(_ bytes: Data, fragment: Int = 3) { self.bytes = bytes; self.fragment = fragment }
+        func read(_ maximum: Int, _ deadline: ContinuousClock.Instant) -> Data? {
+            requested.append(maximum)
+            deadlines.append(deadline)
+            guard !bytes.isEmpty else { return nil }
+            let count = min(maximum, fragment, bytes.count)
+            let result = Data(bytes.prefix(count))
+            bytes.removeFirst(count)
+            return result
+        }
+        func observations() -> ([Int], [ContinuousClock.Instant]) { (requested, deadlines) }
+    }
+
+    private func streamFrame(_ challenge: EnrollmentReceiptFreshnessSession.Challenge) throws -> Data {
+        let signed = try response(challenge)
+        let payload = try XCTUnwrap(EnrollmentFreshnessResponseWire(grantBytes: signed.grant,
+            grantSignature: signed.grantSignature, receiptBytes: signed.receipt,
+            receiptSignature: signed.receiptSignature).canonicalBytes())
+        var length = UInt32(payload.count).bigEndian
+        return withUnsafeBytes(of: &length) { Data($0) } + payload
+    }
+
+    func testStreamExactFragmentedFrameAndEOF() async throws {
+        let attempt = try session()
+        let challenge = await attempt.challenge
+        let reader = try ChunkReader(streamFrame(challenge))
+        let verified = try await attempt.verifyStream(send: { actual, _ in
+            XCTAssertEqual(actual, challenge)
+        }, read: { count, deadline in await reader.read(count, deadline) }, readPersistedPin: { self.pin })
+        XCTAssertEqual(verified.requestID, challenge.requestID)
+        let (requests, deadlines) = await reader.observations()
+        XCTAssertEqual(requests.first, 4)
+        XCTAssertEqual(requests.last, 1)
+        XCTAssertTrue(requests.allSatisfy { (1...8192).contains($0) })
+        XCTAssertTrue(deadlines.allSatisfy { $0 == deadlines.first })
+        do {
+            _ = try await attempt.verifyStream(send: { _, _ in XCTFail("replayed send") },
+                read: { _, _ in nil }, readPersistedPin: { self.pin })
+            XCTFail("replayed")
+        } catch EnrollmentReceiptFreshnessSession.Failure.spent {}
+    }
+
+    func testStreamRejectsOversizeTruncationTrailingAndEmptyRead() async throws {
+        for mode in 0..<5 {
+            let attempt = try session()
+            var bytes = try streamFrame(await attempt.challenge)
+            switch mode {
+            case 0: bytes = Data([0, 0, 32, 1]) // 8193
+            case 1: bytes = Data(bytes.dropLast())
+            case 2: bytes.append(0)
+            case 3: bytes = Data([0, 0, 0, 0])
+            default: break
+            }
+            let reader = ChunkReader(bytes)
+            do {
+                _ = try await attempt.verifyStream(send: { _, _ in },
+                    read: { count, deadline in
+                        if mode == 4 { return Data() }
+                        return await reader.read(count, deadline)
+                    }, readPersistedPin: { XCTFail("invalid stream reached pin"); return self.pin })
+                XCTFail("invalid stream")
+            } catch EnrollmentReceiptFreshnessSession.Failure.wrongGrant {}
+            do {
+                _ = try await attempt.verifyStream(send: { _, _ in XCTFail("retry sent") },
+                    read: { _, _ in nil }, readPersistedPin: { self.pin })
+                XCTFail("retry accepted")
+            } catch EnrollmentReceiptFreshnessSession.Failure.spent {}
+        }
+    }
+
+    func testStreamSendFailureConsumesBeforeRead() async throws {
+        let attempt = try session()
+        enum TransportFailure: Error { case unavailable }
+        do {
+            _ = try await attempt.verifyStream(send: { _, _ in throw TransportFailure.unavailable },
+                read: { _, _ in XCTFail("read after send failure"); return nil }, readPersistedPin: { self.pin })
+            XCTFail("send failure accepted")
+        } catch TransportFailure.unavailable {}
+        do {
+            _ = try await attempt.verifyStream(send: { _, _ in XCTFail("retry sent") },
+                read: { _, _ in nil }, readPersistedPin: { self.pin })
+            XCTFail("retry accepted")
+        } catch EnrollmentReceiptFreshnessSession.Failure.spent {}
+    }
+
 }
