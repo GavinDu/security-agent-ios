@@ -43,3 +43,24 @@ class VerifiedEnrollmentClaimBoundaryTests(unittest.TestCase):
         for path in (ROOT / "ios").rglob("*.swift"):
             self.assertNotIn("installEnrollmentSigningPin(", path.read_text())
         self.assertTrue((ROOT / "Tests/iOS/EnrollmentSigningPinPolicyTests.swift").exists())
+
+    def test_historical_claim_recovery_is_read_only_and_independently_bound(self):
+        source = (ROOT / "Shared/VerifiedEnrollmentReceiptPolicy.swift").read_text()
+        recovery = source.split("static func recoverEvidence(", 1)[1].split("private struct ClaimRecord", 1)[0]
+        for token in ("readPersistedPin()", "record.signingPublicKey == pin",
+                      "trust: .init(signingPublicKey: pin, expected: expected)",
+                      "verified.record == bytes", "after == bytes",
+                      "return RecoveredEvidence(verified.receipt)"):
+            self.assertIn(token, recovery)
+        self.assertNotIn("insertIfAbsent", recovery)
+        self.assertNotIn("return verified", recovery)
+        store = (ROOT / "Shared/SecretStore.swift").read_text()
+        wrapper = store.split("static func recoverEnrollmentClaimEvidence", 1)[1].split("static func acquireCredentialLifetimeLease", 1)[0]
+        for token in ("acquireCredentialMutationLease()", "withExtendedLifetime(lease)",
+                      "expected.requestID.uuidString.lowercased()", "freshnessPin(server:",
+                      "SecItemCopyMatching", "kSecAttrSynchronizable as String] = false"):
+            self.assertIn(token, wrapper)
+        for forbidden in ("SecItemAdd(", "SecItemUpdate(", "SecItemDelete(", "SharedProfileStore.save("):
+            self.assertNotIn(forbidden, wrapper)
+        for path in (ROOT / "ios").rglob("*.swift"):
+            self.assertNotIn("recoverEnrollmentClaimEvidence(", path.read_text())
