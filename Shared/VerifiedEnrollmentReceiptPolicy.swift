@@ -44,6 +44,49 @@ enum VerifiedEnrollmentReceiptPolicy {
         }
     }
 
+    /// Historical evidence only, intentionally distinct from Claim and
+    /// Verified. Cannot be submitted to claim() or used as a fresh grant.
+    struct RecoveredEvidence {
+        let requestID: UUID
+        let transactionID: UUID
+        let reservation: MacPeerAddressReservation
+        let rosterEpoch: UUID
+        let revision: UInt64
+        fileprivate init(_ receipt: MacEnrollmentAddressReceipt) {
+            requestID = receipt.requestID
+            transactionID = receipt.transactionID
+            reservation = receipt.publicReservation
+            rosterEpoch = receipt.rosterEpoch
+            revision = receipt.revision
+        }
+    }
+
+    /// Read-only recovery of an existing claim under the cooperating
+    /// transaction fence. The expected context MUST be obtained from an
+    /// independent durable owner intent, not the record being recovered.
+    /// Neither a record's pin nor its receipt can authorize its own recovery.
+    /// This verifies historical evidence, not present peer liveness or
+    /// permission to commit a profile. No write/delete/reclaim API.
+    static func recoverEvidence(expected: MacEnrollmentAddressReceipt.Expected,
+                                readPersistedPin: () throws -> Data,
+                                readClaim: () throws -> Data?) throws -> RecoveredEvidence {
+        let pin = try readPersistedPin()
+        guard let bytes = try readClaim() else { throw ClaimError.missingReadback }
+        guard (1...4096).contains(bytes.count),
+              let record = try? JSONDecoder().decode(ClaimRecord.self, from: bytes),
+              record.version == 1, record.signingPublicKey == pin else {
+            throw ClaimError.conflictingClaim
+        }
+        let verified = try verify(receiptBytes: record.receiptBytes, signature: record.signature,
+            trust: .init(signingPublicKey: pin, expected: expected))
+        guard verified.record == bytes else { throw ClaimError.conflictingClaim }
+        guard try readPersistedPin() == pin else { throw ClaimError.invalidPin }
+        guard let after = try readClaim() else { throw ClaimError.missingReadback }
+        guard after == bytes else { throw ClaimError.conflictingClaim }
+        guard try readPersistedPin() == pin else { throw ClaimError.invalidPin }
+        return RecoveredEvidence(verified.receipt)
+    }
+
     private struct ClaimRecord: Codable {
         let version: Int
         let signingPublicKey: Data
