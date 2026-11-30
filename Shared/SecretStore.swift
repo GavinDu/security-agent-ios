@@ -82,6 +82,22 @@ enum SharedKeychain {
             }
             return existing
         }
+        // Existing identity reads need no mutation lease. For the missing
+        // case, acquire before re-reading or generating; a racing winner
+        // must be validated, not replaced. Never mint a replacement while
+        // an unresolved credential transaction or PSK record exists.
+        let lease = try acquireCredentialLifetimeLease()
+        defer { withExtendedLifetime(lease) {} }
+        if let existing = try read(identityAccount) {
+            guard WireGuardPrivateIdentityPolicy.accepts(existing) else {
+                throw KeychainError.invalidSecret
+            }
+            return existing
+        }
+        try requireCredentialStartupClear()
+        guard try read(pskAccount) == nil, try read(boundPSKAccount) == nil else {
+            throw KeychainError.invalidSecret
+        }
         // SecItemAdd is atomic across the app and PacketTunnel processes.
         // Never upsert an identity: a loser of this race must adopt the
         // already persisted key rather than replace its enrolled public key.
@@ -151,6 +167,8 @@ enum SharedKeychain {
     /// Future trusted UI only, under the cross-store pairing transaction
     /// lease. Never call from QR import or automatically from a receipt.
     static func installEnrollmentSigningPin(_ confirmed: EnrollmentSigningPinPolicy.Confirmed) throws {
+        let lease = try acquireCredentialLifetimeLease()
+        defer { withExtendedLifetime(lease) {} }
         let account = try enrollmentPinAccount(confirmed.serverPublicKey)
         try EnrollmentSigningPinPolicy.install(confirmed, verifyLocalState: {
             let active = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: existingIdentity())
@@ -159,7 +177,8 @@ enum SharedKeychain {
                   let profile = SharedProfileStore.load(),
                   profile.publicKey == confirmed.serverPublicKey, profile.requiredPSK == nil,
                   try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
-                  try read(pskStageAccount) == nil, try read(rotationStageAccount) == nil
+                  try read(pskStageAccount) == nil, try read(rotationStageAccount) == nil,
+                  try read(rotationIntentAccount) == nil
                   else { throw KeychainError.invalidSecret }
         }, readPin: {
             try readDeviceOnlyEnrollmentPin(account)
@@ -216,7 +235,8 @@ enum SharedKeychain {
         guard active == client, let profile = SharedProfileStore.load(),
               profile.publicKey == server, profile.requiredPSK == nil,
               try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
-              try read(pskStageAccount) == nil, try read(rotationStageAccount) == nil
+              try read(pskStageAccount) == nil, try read(rotationStageAccount) == nil,
+              try read(rotationIntentAccount) == nil
               else { throw KeychainError.invalidSecret }
         return try existingEnrollmentSigningPin(server: server, client: client)
     }
@@ -247,6 +267,8 @@ enum SharedKeychain {
     /// this is not a native preferences commit or permission to start VPN.
     static func claimVerifiedEnrollmentReceipt(_ verified: VerifiedEnrollmentReceiptPolicy.Verified)
         throws -> VerifiedEnrollmentReceiptPolicy.Claim {
+        let lease = try acquireCredentialLifetimeLease()
+        defer { withExtendedLifetime(lease) {} }
         let account = "wireguard.enrollment.claim.v1." + verified.requestID.uuidString.lowercased()
         return try VerifiedEnrollmentReceiptPolicy.claim(verified, verifyLocalState: {
             let active = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: existingIdentity())
@@ -257,7 +279,8 @@ enum SharedKeychain {
                   try existingEnrollmentSigningPin(server: verified.serverPublicKey,
                     client: verified.clientPublicKey) == verified.signingPublicKey,
                   try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
-                  try read(pskStageAccount) == nil, try read(rotationStageAccount) == nil
+                  try read(pskStageAccount) == nil, try read(rotationStageAccount) == nil,
+                  try read(rotationIntentAccount) == nil
                   else { throw KeychainError.invalidSecret }
         }, readClaim: {
             // Scope readback to the same non-synchronizable account.
@@ -283,6 +306,13 @@ enum SharedKeychain {
             default: throw KeychainError.osStatus(status)
             }
         })
+    }
+
+    /// Shared App Group lifetime exclusion for participating tunnel and
+    /// credential writers. No blocking wait on the caller's queue.
+    static func acquireCredentialLifetimeLease() throws -> CredentialLifetimeLease {
+        try CredentialLifetimeLease.acquire(in: FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: AgentConstants.appGroup))
     }
 
     /// Presence-only query for rotation records. Do not return candidate
@@ -359,7 +389,9 @@ enum SharedKeychain {
     static func stageInitialPreSharedKey(serverPublicKey: String,
                                         requirement: PeerPSKRequirement,
                                         secret: Data) throws -> PeerPSKBindingPolicy.StageReceipt {
-        try PeerPSKBindingPolicy.stageInitial(serverPublicKey: serverPublicKey,
+        let lease = try acquireCredentialLifetimeLease()
+        defer { withExtendedLifetime(lease) {} }
+        return try PeerPSKBindingPolicy.stageInitial(serverPublicKey: serverPublicKey,
             requirement: requirement, secret: secret,
             verifyLocalState: { try verifyInitialPSKLocalState(serverPublicKey: serverPublicKey, requirement: requirement) },
             readStage: { try read(pskStageAccount) },
@@ -415,7 +447,9 @@ enum SharedKeychain {
     /// No dispatch or activation follows from successful local persistence.
     static func persistRotationIntent(_ intent: IdentityRotationIntentPolicy.Intent)
         throws -> IdentityRotationIntentPolicy.Intent {
-        try IdentityRotationIntentPolicy.persist(intent,
+        let lease = try acquireCredentialLifetimeLease()
+        defer { withExtendedLifetime(lease) {} }
+        return try IdentityRotationIntentPolicy.persist(intent,
             readIntent: { try read(rotationIntentAccount) },
             recoverStage: { candidate in
                 try recoverRotationCandidate(binding: intent.binding, expectedCandidatePublicKey: candidate)
@@ -448,6 +482,8 @@ enum SharedKeychain {
     /// or discarded until the authenticated rotation protocol is implemented.
     static func stageRotationCandidate(binding: IdentityRotationStagePolicy.Binding)
         throws -> IdentityRotationStagePolicy.Receipt {
+        let lease = try acquireCredentialLifetimeLease()
+        defer { withExtendedLifetime(lease) {} }
         func publicKey(_ secret: Data) throws -> String {
             try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: secret)
                 .publicKey.rawRepresentation.base64EncodedString()

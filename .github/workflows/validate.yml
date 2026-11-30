@@ -494,6 +494,13 @@ jobs:
             Shared/CanonicalWireGuardPublicKeyPolicy.swift Shared/PeerPSKBindingPolicy.swift \
             Shared/PeerPSKConfidentialEnvelope.swift Tests/build/peer_psk_confidential_envelope_smoke.swift
           "$RUNNER_TEMP/peer-psk-envelope-tests"
+      - name: Execute credential lifetime exclusion across native processes
+        shell: bash
+        run: |
+          set -euo pipefail
+          swiftc -swift-version 5 -o "$RUNNER_TEMP/credential-lifetime-tests" \
+            Shared/CredentialLifetimeLease.swift Tests/build/credential_lifetime_lease_smoke.swift
+          "$RUNNER_TEMP/credential-lifetime-tests"
       - name: Generate clean macOS project
         shell: bash
         run: |

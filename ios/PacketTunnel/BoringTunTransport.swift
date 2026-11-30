@@ -9,6 +9,8 @@ final class BoringTunTransport {
     private let queue = DispatchQueue(label: "com.gavindu.securityagent.boringtun")
     private weak var provider: NEPacketTunnelProvider?
     private var codec: BoringTunCodec?
+    // Queue-confined and retained across DNS, route setup and engine I/O.
+    private var credentialLease: CredentialLifetimeLease?
     private let dnsResolver = AsyncUnderlayDNSResolver.shared
     // The DNS worker may outlive an aborted startup. Cancel callback
     // delivery on teardown; the singleton still owns its blocked worker.
@@ -45,6 +47,7 @@ final class BoringTunTransport {
             self.armStartupDeadline(epoch: epoch)
             do {
                 let validated = try profile.validated()
+                self.credentialLease = try SharedKeychain.acquireCredentialLifetimeLease()
                 try SharedKeychain.requireCredentialStartupClear()
                 // Enforce inside the extension, including already-persisted
                 // full profiles; never install unproven 0/0 and ::/0 routes.
@@ -581,6 +584,10 @@ final class BoringTunTransport {
         receivingDatagram = false
         pendingSends = 0
         codec = nil
+        // Release only after epoch invalidation, callback cancellation and
+        // codec destruction. OS cancellation is not proof of drain; the
+        // future owner still needs terminal stop/readback before mutation.
+        credentialLease = nil
     }
 
     func stop(completion: @escaping () -> Void) {
