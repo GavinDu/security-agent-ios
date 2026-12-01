@@ -21,6 +21,7 @@ CANDIDATES = (
     ("feature/enrollment-durable-owner-intent", 278),
     ("feature/enrollment-claim-transaction", 279),
     ("feature/enrollment-scoped-recovery", 280),
+    ("fix/historical-merge-tree-prune", 282),
     ("feature/enrollment-authorized-request", 277),
     ("feature/rotation-dispatch-reservation", 276),
     ("feature/bounded-freshness-response-reader", 259),
@@ -138,6 +139,30 @@ def exact_ancestor(compare: object, feature_sha: str, main_sha: str) -> bool:
     )
 
 
+def _valid_sha(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 40 and all(c in "0123456789abcdef" for c in value)
+
+
+def exact_historical_merge(pull: dict, feature_tree: dict, historical_tree: object,
+                           comparison: object, main_sha: str) -> bool:
+    """Only a complete identical Git tree at the reported merged commit.
+    The caller fetches that tree by immutable commit SHA, not a branch.
+    Partial per-file equality cannot substitute for this proof.
+    """
+    merge_sha = pull.get("merge_commit_sha")
+    feature_sha = (pull.get("head") or {}).get("sha")
+    tree_sha = feature_tree.get("sha")
+    return (
+        _valid_sha(merge_sha) and _valid_sha(feature_sha) and _valid_sha(main_sha)
+        and _valid_sha(tree_sha)
+        and feature_tree.get("truncated") is False
+        and isinstance(historical_tree, dict)
+        and historical_tree.get("truncated") is False
+        and historical_tree.get("sha") == tree_sha
+        and exact_ancestor(comparison, merge_sha, main_sha)
+    )
+
+
 def safe_to_delete(
     branch: str,
     pull: dict,
@@ -148,6 +173,8 @@ def safe_to_delete(
     open_pulls: list[dict],
     history_comparison: object = None,
     main_sha: str = "",
+    historical_tree: object = None,
+    historical_comparison: object = None,
 ) -> bool:
     """Conservative pure policy: no unmerged changes, moved ref or open PR."""
     if branch == "main" or branch not in {name for name, _ in CANDIDATES}:
@@ -169,7 +196,9 @@ def safe_to_delete(
     if not changed_files or len(changed_files) >= 100:
         return False
 
-    history_proven = exact_ancestor(history_comparison, expected, main_sha)
+    history_proven = exact_ancestor(history_comparison, expected, main_sha) or exact_historical_merge(
+        pull, feature_tree, historical_tree, historical_comparison, main_sha
+    )
     main_blobs, feature_blobs = _blobs(main_tree), _blobs(feature_tree)
     # Never discard any entire branch-only file, even outside the PR file list.
     if not set(feature_blobs).issubset(main_blobs):
@@ -267,8 +296,22 @@ def _candidate(branch: str, number: int, main_sha: str, main_tree: dict, token: 
         )
         if not safe_to_delete(branch, pull, reference, main_tree, feature_tree,
                               files, open_pulls, comparison, main_sha):
-            print("Not proven integrated, preserving: " + branch)
-            return False
+            # A squash/rewrite may leave the old feature outside main ancestry.
+            # Only exact complete tree equality at GitHub's historical merge
+            # SHA plus that merge's ancestry can replace the current-byte proof.
+            merge_sha = pull.get("merge_commit_sha")
+            if not _valid_sha(merge_sha):
+                print("Not proven integrated, preserving: " + branch)
+                return False
+            historical_tree = _tree_for_commit(merge_sha, token)
+            historical_comparison = _request(
+                f"/repos/{REPOSITORY}/compare/{merge_sha}...{main_sha}", token
+            )
+            if not safe_to_delete(branch, pull, reference, main_tree, feature_tree,
+                                  files, open_pulls, comparison, main_sha,
+                                  historical_tree, historical_comparison):
+                print("Not proven integrated, preserving: " + branch)
+                return False
 
     # A newer main push or an edited feature branch invalidates the proof.
     latest_main, latest_feature = _ref("main", token), _ref(branch, token)
