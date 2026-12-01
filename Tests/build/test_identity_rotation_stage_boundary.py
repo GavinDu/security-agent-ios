@@ -144,3 +144,16 @@ class IdentityRotationStageBoundaryTests(unittest.TestCase):
         self.assertIn("quarantine = self", barrier)
         self.assertIn("guard retired, !settingsPending, connection == nil", barrier)
         self.assertIn("lease = nil", barrier)
+
+    def test_rotation_dispatch_reservation_is_fenced_and_not_a_live_caller(self):
+        source = (ROOT / "Shared/SecretStore.swift").read_text()
+        reserve = source.split("static func reserveRotationDispatch", 1)[1].split("static func recoverRotationDispatch", 1)[0]
+        self.assertLess(reserve.index("acquireCredentialMutationLease()"), reserve.index("SecItemAdd("))
+        self.assertIn("kSecAttrSynchronizable as String] = false", reserve)
+        self.assertIn("kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly", reserve)
+        recovery = source.split("static func recoverRotationDispatch", 1)[1].split("static func persistRotationIntent", 1)[0]
+        self.assertNotIn("SecItemAdd", recovery)
+        gate = source.split("static func requireCredentialStartupClear", 1)[1].split("private static func pskStageExists", 1)[0]
+        self.assertIn("rotationRecordExists(rotationDispatchAccount)", gate)
+        for path in (ROOT / "ios").rglob("*.swift"):
+            self.assertNotIn("reserveRotationDispatch(", path.read_text())

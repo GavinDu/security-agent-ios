@@ -328,4 +328,68 @@ final class IdentityRotationStagePolicyTests: XCTestCase {
         }
     }
 
+
+    private func dispatchIntent() -> IdentityRotationIntentPolicy.Intent {
+        .init(binding: .init(transactionID: UUID(), serverPublicKey: key(42), activePublicKey: key(3)),
+              roster: .init(epoch: UUID(), revision: 12, oldSlot: 3), candidatePublicKey: key(7))
+    }
+
+    func testDispatchReservationIsSingleUseAndRecoveryIsReadOnly() throws {
+        let intent = dispatchIntent()
+        var stored: Data?
+        var inserts = 0
+        func reserve() throws {
+            try IdentityRotationDispatchPolicy.reserve(intent, recoverIntent: { intent },
+                readReservation: { stored }, insertIfAbsent: { inserts += 1; stored = $0; return .inserted })
+        }
+        try reserve()
+        let exact = stored
+        XCTAssertThrowsError(try reserve()) {
+            XCTAssertEqual($0 as? IdentityRotationDispatchPolicy.Failure, .alreadyReserved)
+        }
+        try IdentityRotationDispatchPolicy.recover(intent, recoverIntent: { intent }, readReservation: { stored })
+        XCTAssertEqual(inserts, 1)
+        XCTAssertEqual(stored, exact)
+    }
+
+    func testDispatchInterruptedInsertOrDuplicateNeverReauthorizes() throws {
+        struct Interrupted: Error {}
+        let intent = dispatchIntent()
+        for ambiguous in [false, true] {
+            var stored: Data?
+            XCTAssertThrowsError(try IdentityRotationDispatchPolicy.reserve(intent,
+                recoverIntent: { intent }, readReservation: { stored }, insertIfAbsent: {
+                    stored = $0
+                    if ambiguous { throw Interrupted() }
+                    return .alreadyExists
+                }))
+            try IdentityRotationDispatchPolicy.recover(intent, recoverIntent: { intent }, readReservation: { stored })
+            XCTAssertThrowsError(try IdentityRotationDispatchPolicy.reserve(intent,
+                recoverIntent: { intent }, readReservation: { stored },
+                insertIfAbsent: { _ in XCTFail("second insert"); return .inserted }))
+        }
+    }
+
+    func testDispatchRejectsDriftMissingAndSubstitutedRecord() throws {
+        let intent = dispatchIntent()
+        let other = dispatchIntent()
+        var stored: Data?
+        try IdentityRotationDispatchPolicy.reserve(intent, recoverIntent: { intent },
+            readReservation: { stored }, insertIfAbsent: { stored = $0; return .inserted })
+        let exact = try XCTUnwrap(stored)
+        XCTAssertThrowsError(try IdentityRotationDispatchPolicy.recover(other,
+            recoverIntent: { other }, readReservation: { exact }))
+        XCTAssertThrowsError(try IdentityRotationDispatchPolicy.recover(intent,
+            recoverIntent: { other }, readReservation: { exact }))
+        for bad in [nil, Data(), Data(exact.dropLast()), Data(repeating: 0, count: 2049)] as [Data?] {
+            XCTAssertThrowsError(try IdentityRotationDispatchPolicy.recover(intent,
+                recoverIntent: { intent }, readReservation: { bad }))
+        }
+        var reads = 0
+        XCTAssertThrowsError(try IdentityRotationDispatchPolicy.recover(intent,
+            recoverIntent: { intent }, readReservation: {
+                reads += 1
+                return reads == 1 ? exact : nil
+            }))
+    }
 }
