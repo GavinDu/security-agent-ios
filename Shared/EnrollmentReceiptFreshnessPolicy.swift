@@ -253,6 +253,25 @@ actor EnrollmentReceiptFreshnessSession {
         return verified
     }
 
+    /// No suspension between the final freshness/abandonment check and the
+    /// synchronous durable claim callback. If expiry/cancellation occurs
+    /// during the insert, the caller must recover historical evidence;
+    /// never infer success or retry a consumed claim.
+    func verifyAuthorizedAndClaim(expected: MacEnrollmentAddressReceipt.Expected,
+        daemonGeneration: UUID,
+        send: @Sendable (Data, ContinuousClock.Instant) async throws -> Void,
+        read: @Sendable (Int, ContinuousClock.Instant) async throws -> Data?,
+        readPersistedPin: () throws -> Data,
+        claim: (VerifiedEnrollmentReceiptPolicy.Verified) throws -> VerifiedEnrollmentReceiptPolicy.Claim
+    ) async throws -> VerifiedEnrollmentReceiptPolicy.Claim {
+        let verified = try await verifyAuthorizedStream(expected: expected, daemonGeneration: daemonGeneration,
+            send: send, read: read, readPersistedPin: readPersistedPin)
+        try checkStreamTime()
+        let result = try claim(verified)
+        try checkStreamTime()
+        return result
+    }
+
     private func checkStreamTime() throws {
         guard !abandoned else { throw Failure.spent }
         guard now() < deadline, !Task.isCancelled else { throw Failure.expired }
