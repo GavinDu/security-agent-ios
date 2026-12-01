@@ -19,6 +19,7 @@ REPOSITORY = "GavinDu/security-agent-ios"
 CANDIDATES = (
     ("feature/enrollment-attempt-abandonment", 275),
     ("feature/enrollment-durable-owner-intent", 278),
+    ("feature/enrollment-claim-transaction", 279),
     ("feature/enrollment-authorized-request", 277),
     ("feature/rotation-dispatch-reservation", 276),
     ("feature/bounded-freshness-response-reader", 259),

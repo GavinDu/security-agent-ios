@@ -61,6 +61,37 @@ final class EnrollmentOwnerIntentPolicyTests: XCTestCase {
         }
     }
 
+    func testFreshExchangeReservationNeverReopensAnExactOrInterruptedIntent() throws {
+        struct Interrupted: Error {}
+        let (expected, scope, generation, pin) = fixture()
+        var stored: Data?
+        var inserts = 0
+        func reserve(interrupt: Bool = false) throws -> Policy.Recovered {
+            try Policy.persist(expected: expected, daemonGeneration: generation, mode: .freshExchange,
+                readPin: { pin }, readIntent: { stored }, insertIfAbsent: {
+                    inserts += 1
+                    stored = $0
+                    if interrupt { throw Interrupted() }
+                })
+        }
+        XCTAssertEqual(try reserve().expected, expected)
+        let exact = try XCTUnwrap(stored)
+        XCTAssertThrowsError(try reserve()) {
+            XCTAssertEqual($0 as? Policy.Failure, .alreadyReserved)
+        }
+        XCTAssertEqual(inserts, 1)
+        XCTAssertEqual(stored, exact)
+        XCTAssertEqual(try Policy.recover(scope: scope, readPin: { pin }, readIntent: { stored }).expected, expected)
+        // Separate simulated initial storage, then an ambiguous write.
+        stored = nil
+        XCTAssertThrowsError(try reserve(interrupt: true))
+        XCTAssertThrowsError(try reserve()) {
+            XCTAssertEqual($0 as? Policy.Failure, .alreadyReserved)
+        }
+        XCTAssertEqual(inserts, 2)
+        XCTAssertEqual(try Policy.recover(scope: scope, readPin: { pin }, readIntent: { stored }).expected, expected)
+    }
+
     func testWrongScopePinAndNoncanonicalRecordsRejected() throws {
         let (expected, scope, generation, pin) = fixture()
         var stored: Data?

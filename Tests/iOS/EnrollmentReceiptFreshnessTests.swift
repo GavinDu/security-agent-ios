@@ -447,4 +447,81 @@ final class EnrollmentReceiptFreshnessTests: XCTestCase {
             XCTFail("attempt reused")
         } catch EnrollmentReceiptFreshnessSession.Failure.spent {}
     }
+
+    func testAuthorizedExchangeClaimsOnceAndHistoricalRecoveryNeverReclaims() async throws {
+        let attempt = try session()
+        let (expected, frame) = try authorizedFixture(await attempt.challenge)
+        let reader = ChunkReader(frame)
+        var stored: Data?
+        var inserts = 0
+        let claim = try await attempt.verifyAuthorizedAndClaim(expected: expected, daemonGeneration: UUID(),
+            send: { _, _ in }, read: { count, deadline in await reader.read(count, deadline) },
+            readPersistedPin: { self.pin }, claim: { verified in
+                try VerifiedEnrollmentReceiptPolicy.claim(verified, verifyLocalState: {},
+                    readClaim: { stored }, insertIfAbsent: { inserts += 1; stored = $0; return .inserted })
+            })
+        XCTAssertEqual(claim.transactionID, expected.transactionID)
+        XCTAssertEqual(inserts, 1)
+        let recovered = try VerifiedEnrollmentReceiptPolicy.recoverEvidence(expected: expected,
+            readPersistedPin: { self.pin }, readClaim: { stored })
+        XCTAssertEqual(recovered.transactionID, claim.transactionID)
+        do {
+            _ = try await attempt.verifyAuthorizedAndClaim(expected: expected, daemonGeneration: UUID(),
+                send: { _, _ in XCTFail("replayed send") }, read: { _, _ in nil },
+                readPersistedPin: { self.pin }, claim: { _ in
+                    XCTFail("replayed claim"); throw EnrollmentReceiptFreshnessSession.Failure.spent
+                })
+            XCTFail("replayed")
+        } catch EnrollmentReceiptFreshnessSession.Failure.spent {}
+        XCTAssertEqual(inserts, 1)
+    }
+
+    func testAuthorizedExchangeNeverClaimsSubstitutedOrAbandonedReply() async throws {
+        for abandon in [false, true] {
+            let attempt = try session()
+            let (original, frame) = try authorizedFixture(await attempt.challenge)
+            let expected = MacEnrollmentAddressReceipt.Expected(requestID: original.requestID,
+                transactionID: abandon ? original.transactionID : UUID(),
+                serverPublicKey: original.serverPublicKey, clientPublicKey: original.clientPublicKey,
+                rosterEpoch: original.rosterEpoch, revision: original.revision, slot: original.slot)
+            let reader = ChunkReader(frame)
+            do {
+                _ = try await attempt.verifyAuthorizedAndClaim(expected: expected, daemonGeneration: UUID(),
+                    send: { _, _ in },
+                    read: { count, deadline in
+                        let chunk = await reader.read(count, deadline)
+                        if abandon && chunk == nil { await attempt.abandon() }
+                        return chunk
+                    }, readPersistedPin: { self.pin }, claim: { _ in
+                        XCTFail("invalid response reached claim")
+                        throw EnrollmentReceiptFreshnessSession.Failure.wrongGrant
+                    })
+                XCTFail("invalid response accepted")
+            } catch {
+                XCTAssertEqual(error as? EnrollmentReceiptFreshnessSession.Failure, abandon ? .spent : .wrongGrant)
+            }
+        }
+    }
+
+    func testExpiryDuringDurableClaimReturnsOnlyHistoricalEvidence() async throws {
+        var clock = ContinuousClock().now
+        let attempt = try session(now: { clock })
+        let (expected, frame) = try authorizedFixture(await attempt.challenge)
+        let reader = ChunkReader(frame)
+        var stored: Data?
+        do {
+            _ = try await attempt.verifyAuthorizedAndClaim(expected: expected, daemonGeneration: UUID(),
+                send: { _, _ in }, read: { count, deadline in await reader.read(count, deadline) },
+                readPersistedPin: { self.pin }, claim: { verified in
+                    let result = try VerifiedEnrollmentReceiptPolicy.claim(verified, verifyLocalState: {},
+                        readClaim: { stored }, insertIfAbsent: { stored = $0; return .inserted })
+                    clock = clock.advanced(by: .seconds(31))
+                    return result
+                })
+            XCTFail("expired claim returned as fresh")
+        } catch EnrollmentReceiptFreshnessSession.Failure.expired {}
+        XCTAssertNotNil(stored)
+        XCTAssertEqual(try VerifiedEnrollmentReceiptPolicy.recoverEvidence(expected: expected,
+            readPersistedPin: { self.pin }, readClaim: { stored }).transactionID, expected.transactionID)
+    }
 }

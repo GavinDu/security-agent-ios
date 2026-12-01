@@ -146,12 +146,18 @@ enum SharedKeychain {
     /// Both cooperating credential locks and clear preference journal are
     /// mandatory. No network dispatch, claim or profile activation.
     static func persistEnrollmentOwnerIntent(expected: MacEnrollmentAddressReceipt.Expected,
-        daemonGeneration: UUID) throws -> EnrollmentOwnerIntentPolicy.Recovered {
+        daemonGeneration: UUID, mode: EnrollmentOwnerIntentPolicy.Mode = .historicalOrInsert)
+        throws -> EnrollmentOwnerIntentPolicy.Recovered {
         let lease = try acquireCredentialMutationLease()
         defer { withExtendedLifetime(lease) {} }
         let account = "wireguard.enrollment.intent.v1." + expected.requestID.uuidString.lowercased()
+        if mode == .freshExchange {
+            let claimAccount = "wireguard.enrollment.claim.v1." + expected.requestID.uuidString.lowercased()
+            guard try readDeviceOnlyEnrollmentPin(claimAccount) == nil
+                else { throw EnrollmentOwnerIntentPolicy.Failure.alreadyReserved }
+        }
         return try EnrollmentOwnerIntentPolicy.persist(expected: expected, daemonGeneration: daemonGeneration,
-            readPin: { try freshnessPin(server: expected.serverPublicKey, client: expected.clientPublicKey) },
+            mode: mode, readPin: { try freshnessPin(server: expected.serverPublicKey, client: expected.clientPublicKey) },
             readIntent: { try readDeviceOnlyEnrollmentPin(account) },
             insertIfAbsent: { bytes in
                 var q = try query(account)
@@ -159,6 +165,9 @@ enum SharedKeychain {
                 q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
                 q[kSecAttrSynchronizable as String] = false
                 let status = SecItemAdd(q as CFDictionary, nil)
+                if mode == .freshExchange && status == errSecDuplicateItem {
+                    throw EnrollmentOwnerIntentPolicy.Failure.alreadyReserved
+                }
                 guard status == errSecSuccess || status == errSecDuplicateItem else {
                     throw KeychainError.osStatus(status)
                 }
@@ -323,17 +332,56 @@ enum SharedKeychain {
             })
     }
 
+    /// Connect the durable intent, exact one-shot authenticated exchange,
+    /// and insert-only claim. The external owner must authenticate its
+    /// channel and authorization BEFORE calling; these closures are NOT
+    /// an endpoint, authentication capability or authorization protocol.
+    /// No credential locks are held over network suspension. Claim
+    /// revalidates the exact durable context under both local locks.
+    static func completeAuthorizedEnrollmentClaim(expected: MacEnrollmentAddressReceipt.Expected,
+        daemonGeneration: UUID,
+        send: @Sendable (Data, ContinuousClock.Instant) async throws -> Void,
+        read: @Sendable (Int, ContinuousClock.Instant) async throws -> Data?)
+        async throws -> VerifiedEnrollmentReceiptPolicy.Claim {
+        try Task.checkCancellation()
+        // Existing or ambiguous reservations are recovery-only; do not create
+        // a second stream for the same independently authorized request.
+        let intent = try persistEnrollmentOwnerIntent(expected: expected, daemonGeneration: daemonGeneration,
+            mode: .freshExchange)
+        let session = try beginEnrollmentFreshness(requestID: expected.requestID,
+            server: expected.serverPublicKey, client: expected.clientPublicKey)
+        return try await session.verifyAuthorizedAndClaim(expected: intent.expected,
+            daemonGeneration: intent.daemonGeneration, send: send, read: read,
+            readPersistedPin: {
+                try freshnessPin(server: expected.serverPublicKey, client: expected.clientPublicKey)
+            }, claim: { verified in
+                try claimVerifiedEnrollmentReceipt(verified, validateOwnerIntent: {
+                    try Task.checkCancellation()
+                    let account = "wireguard.enrollment.intent.v1." + expected.requestID.uuidString.lowercased()
+                    let stored = try EnrollmentOwnerIntentPolicy.recover(
+                        scope: .init(requestID: expected.requestID, serverPublicKey: expected.serverPublicKey,
+                                     clientPublicKey: expected.clientPublicKey),
+                        readPin: { try freshnessPin(server: expected.serverPublicKey, client: expected.clientPublicKey) },
+                        readIntent: { try readDeviceOnlyEnrollmentPin(account) })
+                    guard stored.expected == expected, stored.daemonGeneration == daemonGeneration
+                        else { throw EnrollmentOwnerIntentPolicy.Failure.conflictingIntent }
+                })
+            })
+    }
+
     /// Future authenticated client transaction owner only. No UI or tunnel
     /// caller. The independently pinned signing identity and expected
     /// receipt context must already have been established out of band.
     /// Atomic Keychain claim prevents app/extension racing the same request;
     /// this is not a native preferences commit or permission to start VPN.
-    static func claimVerifiedEnrollmentReceipt(_ verified: VerifiedEnrollmentReceiptPolicy.Verified)
+    private static func claimVerifiedEnrollmentReceipt(_ verified: VerifiedEnrollmentReceiptPolicy.Verified,
+        validateOwnerIntent: () throws -> Void)
         throws -> VerifiedEnrollmentReceiptPolicy.Claim {
         let lease = try acquireCredentialMutationLease()
         defer { withExtendedLifetime(lease) {} }
         let account = "wireguard.enrollment.claim.v1." + verified.requestID.uuidString.lowercased()
         return try VerifiedEnrollmentReceiptPolicy.claim(verified, verifyLocalState: {
+            try validateOwnerIntent()
             let active = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: existingIdentity())
                 .publicKey.rawRepresentation.base64EncodedString()
             guard active == verified.clientPublicKey,
