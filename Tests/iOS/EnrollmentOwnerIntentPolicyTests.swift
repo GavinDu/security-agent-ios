@@ -78,4 +78,31 @@ final class EnrollmentOwnerIntentPolicyTests: XCTestCase {
             readPin: { pin }, readIntent: { XCTFail("read invalid context"); return nil },
             insertIfAbsent: { _ in XCTFail("invalid insertion") }))
     }
+
+    func testRecoveredOwnerIntentBindsActualSignedClaimRecovery() throws {
+        let (expected, scope, generation, _) = fixture()
+        let signer = Curve25519.Signing.PrivateKey()
+        let pin = signer.publicKey.rawRepresentation
+        var intent: Data?
+        _ = try Policy.persist(expected: expected, daemonGeneration: generation,
+            readPin: { pin }, readIntent: { intent }, insertIfAbsent: { intent = $0 })
+        let recovered = try Policy.recover(scope: scope, readPin: { pin }, readIntent: { intent })
+        let object: [String: Any] = ["version": 1, "kind": "enrollment-committed",
+            "requestID": expected.requestID.uuidString, "transactionID": expected.transactionID.uuidString,
+            "serverPublicKey": expected.serverPublicKey, "clientPublicKey": expected.clientPublicKey,
+            "rosterEpoch": expected.rosterEpoch.uuidString, "revision": expected.revision, "slot": Int(expected.slot)]
+        let bytes = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        let signature = try signer.signature(for: VerifiedEnrollmentReceiptPolicy.signingMessage(receiptBytes: bytes))
+        let verified = try VerifiedEnrollmentReceiptPolicy.verify(receiptBytes: bytes,
+            signature: signature, trust: .init(signingPublicKey: pin, expected: recovered.expected))
+        var claim: Data?
+        _ = try VerifiedEnrollmentReceiptPolicy.claim(verified, verifyLocalState: {},
+            readClaim: { claim }, insertIfAbsent: { claim = $0; return .inserted })
+        let evidence = try VerifiedEnrollmentReceiptPolicy.recoverEvidence(expected: recovered.expected,
+            readPersistedPin: { pin }, readClaim: { claim })
+        XCTAssertEqual(evidence.transactionID, expected.transactionID)
+        XCTAssertEqual(evidence.reservation.slot, expected.slot)
+        XCTAssertThrowsError(try VerifiedEnrollmentReceiptPolicy.claim(verified, verifyLocalState: {},
+            readClaim: { claim }, insertIfAbsent: { _ in XCTFail("reclaim"); return .inserted }))
+    }
 }

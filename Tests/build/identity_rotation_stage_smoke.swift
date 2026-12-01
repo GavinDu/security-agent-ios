@@ -92,6 +92,45 @@ struct IdentityRotationStageSmoke {
             preconditionFailure("different staged candidate accepted")
         } catch IdentityRotationIntentPolicy.Failure.candidateMismatch {}
         precondition(intentInserts == 1)
+        // Exercise the exact persisted intent and stage through the new
+        // local dispatch reservation boundary, not just a canned value.
+        func recoverExactIntent() throws -> IdentityRotationIntentPolicy.Intent {
+            try IdentityRotationIntentPolicy.recover(binding: binding, roster: roster,
+                readIntent: { durable }, recoverStage: exactStage)
+        }
+        var reservation: Data?
+        var dispatchInserts = 0
+        func reserveDispatch() throws {
+            try IdentityRotationDispatchPolicy.reserve(intent, recoverIntent: recoverExactIntent,
+                readReservation: { reservation }, insertIfAbsent: {
+                    dispatchInserts += 1; reservation = $0; return .inserted
+                })
+        }
+        try reserveDispatch()
+        do {
+            try reserveDispatch()
+            preconditionFailure("duplicate dispatch reservation")
+        } catch IdentityRotationDispatchPolicy.Failure.alreadyReserved {}
+        try IdentityRotationDispatchPolicy.recover(intent, recoverIntent: recoverExactIntent,
+            readReservation: { reservation })
+        precondition(dispatchInserts == 1)
+        let exactReservation = reservation
+        reservation = nil
+        do {
+            try IdentityRotationDispatchPolicy.recover(intent, recoverIntent: recoverExactIntent,
+                readReservation: { reservation })
+            preconditionFailure("missing dispatch reservation accepted")
+        } catch IdentityRotationDispatchPolicy.Failure.missingReadback {}
+        reservation = exactReservation
+        let exactIntent = durable
+        durable = nil
+        do {
+            try IdentityRotationDispatchPolicy.recover(intent, recoverIntent: recoverExactIntent,
+                readReservation: { reservation })
+            preconditionFailure("dispatch recovery without durable intent")
+        } catch IdentityRotationIntentPolicy.Failure.missingIntent {}
+        durable = exactIntent
+        precondition(dispatchInserts == 1)
         for stagePresent in [false, true] {
             for intentPresent in [false, true] {
                 do {
