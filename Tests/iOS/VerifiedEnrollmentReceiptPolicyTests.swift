@@ -188,4 +188,79 @@ final class VerifiedEnrollmentReceiptPolicyTests: XCTestCase {
         let duplicate = Data(("{\"version\":1," + String(decoding: wire.dropFirst(), as: UTF8.self)).utf8)
         XCTAssertThrowsError(try MacSignedEnrollmentReceipt.verifyWire(duplicate, trust: f.trust))
     }
+
+    func testInterruptedClaimRecoversHistoricalEvidenceButNeverReclaims() throws {
+        enum Failure: Error { case interrupted }
+        let f = try fixture(slot: 19)
+        let verified = try f.verified()
+        var stored: Data?
+        XCTAssertThrowsError(try Policy.claim(verified, verifyLocalState: {}, readClaim: { stored },
+            insertIfAbsent: { stored = $0; throw Failure.interrupted }))
+        let evidence = try Policy.recoverEvidence(expected: f.expected,
+            readPersistedPin: { f.trust.signingPublicKey }, readClaim: { stored })
+        XCTAssertEqual(evidence.requestID, f.expected.requestID)
+        XCTAssertEqual(evidence.transactionID, f.expected.transactionID)
+        XCTAssertEqual(evidence.rosterEpoch, f.expected.rosterEpoch)
+        XCTAssertEqual(evidence.revision, f.expected.revision)
+        XCTAssertEqual(evidence.reservation.slot, 19)
+        XCTAssertThrowsError(try Policy.claim(verified, verifyLocalState: {}, readClaim: { stored },
+            insertIfAbsent: { _ in XCTFail("recovery permitted a second claim"); return .inserted })) {
+            XCTAssertEqual($0 as? Policy.ClaimError, .alreadyClaimed)
+        }
+    }
+
+    func testClaimRecoveryRejectsSubstitutedContextPinAndRecord() throws {
+        let f = try fixture()
+        let verified = try f.verified()
+        var stored: Data?
+        _ = try Policy.claim(verified, verifyLocalState: {}, readClaim: { stored },
+            insertIfAbsent: { stored = $0; return .inserted })
+        let exact = try XCTUnwrap(stored)
+        let wrong = try fixture(slot: 3, requestID: f.expected.requestID)
+        XCTAssertThrowsError(try Policy.recoverEvidence(expected: wrong.expected,
+            readPersistedPin: { f.trust.signingPublicKey }, readClaim: { exact }))
+        XCTAssertThrowsError(try Policy.recoverEvidence(expected: f.expected,
+            readPersistedPin: { wrong.trust.signingPublicKey }, readClaim: { exact }))
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: exact) as? [String: Any])
+        object["signature"] = Data(repeating: 0, count: 64).base64EncodedString()
+        let invalidSignature = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        object["signature"] = try f.signer.signature(for: Policy.signingMessage(receiptBytes: f.bytes)).base64EncodedString()
+        object["extra"] = true
+        let noncanonical = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        for bad in [Data(), Data(repeating: 0, count: 4097), Data(exact.dropLast()),
+                    Data(" ".utf8) + exact, invalidSignature, noncanonical] {
+            XCTAssertThrowsError(try Policy.recoverEvidence(expected: f.expected,
+                readPersistedPin: { f.trust.signingPublicKey }, readClaim: { bad }))
+        }
+    }
+
+    func testClaimRecoveryRejectsMissingAndChangedReadbackOrPin() throws {
+        let f = try fixture()
+        var stored: Data?
+        _ = try Policy.claim(f.verified(), verifyLocalState: {}, readClaim: { stored },
+            insertIfAbsent: { stored = $0; return .inserted })
+        let exact = try XCTUnwrap(stored)
+        for missing in [false, true] {
+            var reads = 0
+            XCTAssertThrowsError(try Policy.recoverEvidence(expected: f.expected,
+                readPersistedPin: { f.trust.signingPublicKey }, readClaim: {
+                    reads += 1
+                    if reads == 1 { return exact }
+                    return missing ? nil : Data(exact.dropLast())
+                }))
+        }
+        var pins = 0
+        XCTAssertThrowsError(try Policy.recoverEvidence(expected: f.expected,
+            readPersistedPin: {
+                pins += 1
+                return pins == 3 ? Data(repeating: 1, count: 32) : f.trust.signingPublicKey
+            }, readClaim: { exact })) {
+            XCTAssertEqual($0 as? Policy.ClaimError, .invalidPin)
+        }
+        XCTAssertThrowsError(try Policy.recoverEvidence(expected: f.expected,
+            readPersistedPin: { f.trust.signingPublicKey }, readClaim: { nil })) {
+            XCTAssertEqual($0 as? Policy.ClaimError, .missingReadback)
+        }
+    }
+
 }
