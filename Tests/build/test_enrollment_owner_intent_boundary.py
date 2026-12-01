@@ -19,3 +19,24 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         for path in (ROOT / "ios").rglob("*.swift"):
             for token in ("persistEnrollmentOwnerIntent(", "recoverEnrollmentOwnerIntent("):
                 self.assertNotIn(token, path.read_text())
+
+    def test_integrated_claim_requires_durable_context_under_same_local_lease(self):
+        source = (ROOT / "Shared/SecretStore.swift").read_text()
+        entry = source.split("static func completeAuthorizedEnrollmentClaim", 1)[1].split("private static func claimVerifiedEnrollmentReceipt", 1)[0]
+        self.assertLess(entry.index("persistEnrollmentOwnerIntent("), entry.index("beginEnrollmentFreshness("))
+        self.assertLess(entry.index("beginEnrollmentFreshness("), entry.index("session.verifyAuthorizedAndClaim("))
+        self.assertIn("claimVerifiedEnrollmentReceipt(verified, validateOwnerIntent:", entry)
+        self.assertIn("EnrollmentOwnerIntentPolicy.recover(", entry)
+        self.assertIn("stored.expected == expected, stored.daemonGeneration == daemonGeneration", entry)
+        self.assertNotIn("acquireCredentialMutationLease()", entry)
+        claim = source.split("private static func claimVerifiedEnrollmentReceipt", 1)[1].split("static func recoverEnrollmentClaimEvidence", 1)[0]
+        self.assertNotIn("validateOwnerIntent: () throws -> Void =", claim)
+        self.assertLess(claim.index("acquireCredentialMutationLease()"), claim.index("try validateOwnerIntent()"))
+        self.assertLess(claim.index("try validateOwnerIntent()"), claim.index("SecItemAdd("))
+        actor = (ROOT / "Shared/EnrollmentReceiptFreshnessPolicy.swift").read_text()
+        method = actor.split("func verifyAuthorizedAndClaim(", 1)[1].split("private func checkStreamTime()", 1)[0]
+        self.assertLess(method.index("try await verifyAuthorizedStream"), method.index("try checkStreamTime()"))
+        self.assertLess(method.index("try checkStreamTime()"), method.index("try claim(verified)"))
+        self.assertIn("try checkStreamTime()", method.split("try claim(verified)", 1)[1])
+        for path in (ROOT / "ios").rglob("*.swift"):
+            self.assertNotIn("completeAuthorizedEnrollmentClaim(", path.read_text())

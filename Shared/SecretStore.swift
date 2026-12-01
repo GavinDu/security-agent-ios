@@ -362,8 +362,8 @@ enum SharedKeychain {
     /// receipt context must already have been established out of band.
     /// Atomic Keychain claim prevents app/extension racing the same request;
     /// this is not a native preferences commit or permission to start VPN.
-    static func claimVerifiedEnrollmentReceipt(_ verified: VerifiedEnrollmentReceiptPolicy.Verified,
-        validateOwnerIntent: () throws -> Void = {})
+    private static func claimVerifiedEnrollmentReceipt(_ verified: VerifiedEnrollmentReceiptPolicy.Verified,
+        validateOwnerIntent: () throws -> Void)
         throws -> VerifiedEnrollmentReceiptPolicy.Claim {
         let lease = try acquireCredentialMutationLease()
         defer { withExtendedLifetime(lease) {} }
