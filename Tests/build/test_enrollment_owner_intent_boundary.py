@@ -51,3 +51,21 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         self.assertLess(entry.index("mode: .freshExchange"), entry.index("beginEnrollmentFreshness("))
         policy = (ROOT / "Shared/EnrollmentOwnerIntentPolicy.swift").read_text()
         self.assertIn("guard mode != .freshExchange else { throw Failure.alreadyReserved }", policy)
+
+    def test_scoped_recovery_binds_both_records_under_one_lease(self):
+        source = (ROOT / "Shared/SecretStore.swift").read_text()
+        recovery = source.split("static func recoverEnrollmentClaimEvidence", 1)[1].split("static func acquireCredentialLifetimeLease", 1)[0]
+        self.assertIn("scope: EnrollmentOwnerIntentPolicy.Scope", recovery)
+        self.assertEqual(recovery.count("acquireCredentialMutationLease()"), 1)
+        self.assertLess(recovery.index("acquireCredentialMutationLease()"), recovery.index("EnrollmentOwnerIntentPolicy.recoverClaim("))
+        for token in ("freshnessPin(server:", "readDeviceOnlyEnrollmentPin(intentAccount)", "readDeviceOnlyEnrollmentPin(claimAccount)"):
+            self.assertIn(token, recovery)
+        for token in ("SecItemAdd(", "SecItemUpdate(", "SecItemDelete(", "beginEnrollmentFreshness(", "SharedProfileStore.save("):
+            self.assertNotIn(token, recovery)
+        policy = (ROOT / "Shared/EnrollmentOwnerIntentPolicy.swift").read_text()
+        combined = policy.split("static func recoverClaim(", 1)[1].split("private struct Record", 1)[0]
+        self.assertIn("expected: intent.expected", combined)
+        self.assertLess(combined.index("let intent = try recover("), combined.index("let claimBytes = try readClaim()"))
+        self.assertIn("_ = try stableIntent()", combined)
+        self.assertIn("_ = try stableClaim()", combined)
+        self.assertIn("_ = try stablePin()", combined)

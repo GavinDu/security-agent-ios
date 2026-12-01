@@ -129,10 +129,41 @@ final class EnrollmentOwnerIntentPolicyTests: XCTestCase {
         var claim: Data?
         _ = try VerifiedEnrollmentReceiptPolicy.claim(verified, verifyLocalState: {},
             readClaim: { claim }, insertIfAbsent: { claim = $0; return .inserted })
-        let evidence = try VerifiedEnrollmentReceiptPolicy.recoverEvidence(expected: recovered.expected,
-            readPersistedPin: { pin }, readClaim: { claim })
-        XCTAssertEqual(evidence.transactionID, expected.transactionID)
-        XCTAssertEqual(evidence.reservation.slot, expected.slot)
+        let evidence = try Policy.recoverClaim(scope: scope, readPin: { pin },
+            readIntent: { intent }, readClaim: { claim })
+        XCTAssertEqual(evidence.intent.daemonGeneration, generation)
+        XCTAssertEqual(evidence.evidence.transactionID, expected.transactionID)
+        XCTAssertEqual(evidence.evidence.reservation.slot, expected.slot)
+        XCTAssertThrowsError(try Policy.recoverClaim(scope: scope, readPin: { pin },
+            readIntent: { nil }, readClaim: { XCTFail("claim read without intent"); return claim }))
+        XCTAssertThrowsError(try Policy.recoverClaim(scope: scope, readPin: { pin },
+            readIntent: { intent }, readClaim: { nil })) {
+            XCTAssertEqual($0 as? VerifiedEnrollmentReceiptPolicy.ClaimError, .missingReadback)
+        }
+        var claimReads = 0
+        XCTAssertThrowsError(try Policy.recoverClaim(scope: scope, readPin: { pin },
+            readIntent: { intent }, readClaim: {
+                claimReads += 1
+                return claimReads == 1 ? claim : Data([0])
+            })) {
+            XCTAssertEqual($0 as? VerifiedEnrollmentReceiptPolicy.ClaimError, .conflictingClaim)
+        }
+        var sawClaim = false
+        XCTAssertThrowsError(try Policy.recoverClaim(scope: scope, readPin: { pin },
+            readIntent: { sawClaim ? Data([0]) : intent },
+            readClaim: { sawClaim = true; return claim })) {
+            XCTAssertEqual($0 as? Policy.Failure, .conflictingIntent)
+        }
+        sawClaim = false
+        XCTAssertThrowsError(try Policy.recoverClaim(scope: scope, readPin: {
+            sawClaim ? Data(repeating: 1, count: 32) : pin
+        }, readIntent: { intent }, readClaim: { sawClaim = true; return claim })) {
+            XCTAssertEqual($0 as? Policy.Failure, .pinChanged)
+        }
+        let wrongScope = Policy.Scope(requestID: UUID(), serverPublicKey: scope.serverPublicKey,
+            clientPublicKey: scope.clientPublicKey)
+        XCTAssertThrowsError(try Policy.recoverClaim(scope: wrongScope, readPin: { pin },
+            readIntent: { intent }, readClaim: { XCTFail("claim read for wrong scope"); return claim }))
         XCTAssertThrowsError(try VerifiedEnrollmentReceiptPolicy.claim(verified, verifyLocalState: {},
             readClaim: { claim }, insertIfAbsent: { _ in XCTFail("reclaim"); return .inserted }))
     }
