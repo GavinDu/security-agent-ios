@@ -253,3 +253,58 @@ enum IdentityRotationIntentPolicy {
         return bytes
     }
 }
+
+
+/// Insert-only local dispatch reservation. Presence means remote outcome
+/// may be unknown, even if transmission never began. The trusted owner
+/// must independently authenticate remote authorization and own its fence.
+/// No network dispatch, key activation, rollback or deletion is provided.
+enum IdentityRotationDispatchPolicy {
+    typealias Intent = IdentityRotationIntentPolicy.Intent
+    enum Failure: Error, Equatable {
+        case invalidIntent, intentChanged, alreadyReserved, missingReadback, conflictingReservation
+    }
+    private struct Record: Codable {
+        let version: Int
+        let intent: Intent
+    }
+    private static func canonical(_ intent: Intent) throws -> Data {
+        guard intent.isValid else { throw Failure.invalidIntent }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let bytes = try encoder.encode(Record(version: 1, intent: intent))
+        guard (1...2048).contains(bytes.count) else { throw Failure.invalidIntent }
+        return bytes
+    }
+
+    /// Only a new, exactly read-back insertion may return success.
+    /// A duplicate or ambiguous insert is recovery-only, never a retry.
+    static func reserve(_ expected: Intent,
+                        recoverIntent: () throws -> Intent,
+                        readReservation: () throws -> Data?,
+                        insertIfAbsent: (Data) throws -> ImmutableIdentityInstaller.InsertResult) throws {
+        let bytes = try canonical(expected)
+        guard try recoverIntent() == expected else { throw Failure.intentChanged }
+        if let existing = try readReservation() {
+            throw existing == bytes ? Failure.alreadyReserved : Failure.conflictingReservation
+        }
+        guard try recoverIntent() == expected else { throw Failure.intentChanged }
+        let result = try insertIfAbsent(bytes)
+        try recover(expected, recoverIntent: recoverIntent, readReservation: readReservation)
+        guard result == .inserted else { throw Failure.alreadyReserved }
+    }
+
+    /// Read-only proof that the exact reservation exists, not evidence
+    /// of remote outcome or permission to send again.
+    static func recover(_ expected: Intent,
+                        recoverIntent: () throws -> Intent,
+                        readReservation: () throws -> Data?) throws {
+        let bytes = try canonical(expected)
+        guard try recoverIntent() == expected else { throw Failure.intentChanged }
+        guard let existing = try readReservation() else { throw Failure.missingReadback }
+        guard existing == bytes else { throw Failure.conflictingReservation }
+        guard try recoverIntent() == expected else { throw Failure.intentChanged }
+        guard let after = try readReservation() else { throw Failure.missingReadback }
+        guard after == bytes else { throw Failure.conflictingReservation }
+    }
+}
