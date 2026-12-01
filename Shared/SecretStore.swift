@@ -11,6 +11,7 @@ enum SharedKeychain {
     private static let boundPSKAccount = "wireguard.preSharedKey.bound.v1"
     private static let rotationStageAccount = "iphone.rotation.stage.v1"
     private static let rotationIntentAccount = "iphone.rotation.intent.v1"
+    private static let rotationDispatchAccount = "iphone.rotation.dispatch.v1"
     private static let pskStageAccount = "wireguard.preSharedKey.stage.v1"
 
     enum KeychainError: LocalizedError {
@@ -178,7 +179,7 @@ enum SharedKeychain {
                   profile.publicKey == confirmed.serverPublicKey, profile.requiredPSK == nil,
                   try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
                   try read(pskStageAccount) == nil, try read(rotationStageAccount) == nil,
-                  try read(rotationIntentAccount) == nil
+                  try read(rotationIntentAccount) == nil, try !rotationRecordExists(rotationDispatchAccount)
                   else { throw KeychainError.invalidSecret }
         }, readPin: {
             try readDeviceOnlyEnrollmentPin(account)
@@ -236,7 +237,7 @@ enum SharedKeychain {
               profile.publicKey == server, profile.requiredPSK == nil,
               try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
               try read(pskStageAccount) == nil, try read(rotationStageAccount) == nil,
-              try read(rotationIntentAccount) == nil
+              try read(rotationIntentAccount) == nil, try !rotationRecordExists(rotationDispatchAccount)
               else { throw KeychainError.invalidSecret }
         return try existingEnrollmentSigningPin(server: server, client: client)
     }
@@ -293,7 +294,7 @@ enum SharedKeychain {
                     client: verified.clientPublicKey) == verified.signingPublicKey,
                   try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
                   try read(pskStageAccount) == nil, try read(rotationStageAccount) == nil,
-                  try read(rotationIntentAccount) == nil
+                  try read(rotationIntentAccount) == nil, try !rotationRecordExists(rotationDispatchAccount)
                   else { throw KeychainError.invalidSecret }
         }, readClaim: {
             // Scope readback to the same non-synchronizable account.
@@ -358,6 +359,9 @@ enum SharedKeychain {
             try IdentityRotationIntentPolicy.requireClearForStartup(
                 stageExists: { try rotationRecordExists(rotationStageAccount) },
                 intentExists: { try rotationRecordExists(rotationIntentAccount) })
+            guard try !rotationRecordExists(rotationDispatchAccount) else {
+                throw IdentityRotationIntentPolicy.StartupFailure.pendingRotation
+            }
         } catch IdentityRotationIntentPolicy.StartupFailure.pendingRotation {
             throw KeychainError.pendingIdentityRotation
         }
@@ -449,7 +453,7 @@ enum SharedKeychain {
               profile.publicKey == serverPublicKey, profile.requiredPSK == nil,
               try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
               try read(rotationStageAccount) == nil,
-              try read(rotationIntentAccount) == nil else { throw KeychainError.invalidSecret }
+              try read(rotationIntentAccount) == nil, try !rotationRecordExists(rotationDispatchAccount) else { throw KeychainError.invalidSecret }
     }
 
     /// Local readback gate only. Rotation of PSK-protected peers requires
@@ -463,6 +467,38 @@ enum SharedKeychain {
             .publicKey.rawRepresentation.base64EncodedString()
     }
 
+    /// Local one-shot dispatch reservation, only for a future authenticated
+    /// owner. Both credential locks and a clear preferences journal are
+    /// required. This never sends, activates, revokes or deletes a key.
+    static func reserveRotationDispatch(_ expected: IdentityRotationIntentPolicy.Intent) throws {
+        let lease = try acquireCredentialMutationLease()
+        defer { withExtendedLifetime(lease) {} }
+        try IdentityRotationDispatchPolicy.reserve(expected,
+            recoverIntent: { try recoverRotationIntent(binding: expected.binding, roster: expected.roster) },
+            readReservation: { try read(rotationDispatchAccount) },
+            insertIfAbsent: { bytes in
+                var q = try query(rotationDispatchAccount)
+                q[kSecValueData as String] = bytes
+                q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+                q[kSecAttrSynchronizable as String] = false
+                let status = SecItemAdd(q as CFDictionary, nil)
+                switch status {
+                case errSecSuccess: return .inserted
+                case errSecDuplicateItem: return .alreadyExists
+                default: throw KeychainError.osStatus(status)
+                }
+            })
+    }
+
+    /// Read-only historical local reservation, never a resend permission.
+    static func recoverRotationDispatch(_ expected: IdentityRotationIntentPolicy.Intent) throws {
+        let lease = try acquireCredentialMutationLease()
+        defer { withExtendedLifetime(lease) {} }
+        try IdentityRotationDispatchPolicy.recover(expected,
+            recoverIntent: { try recoverRotationIntent(binding: expected.binding, roster: expected.roster) },
+            readReservation: { try read(rotationDispatchAccount) })
+    }
+
     /// Persist only under the future authenticated owner's process fence.
     /// Separate device-only public metadata; never copy into QR or defaults.
     /// No dispatch or activation follows from successful local persistence.
@@ -470,6 +506,7 @@ enum SharedKeychain {
         throws -> IdentityRotationIntentPolicy.Intent {
         let lease = try acquireCredentialMutationLease()
         defer { withExtendedLifetime(lease) {} }
+        guard try !rotationRecordExists(rotationDispatchAccount) else { throw KeychainError.invalidSecret }
         return try IdentityRotationIntentPolicy.persist(intent,
             readIntent: { try read(rotationIntentAccount) },
             recoverStage: { candidate in
@@ -511,11 +548,11 @@ enum SharedKeychain {
         }
         // Any recorded intent (including a corrupt record) forbids the
         // pre-intent retry path. Repeated checks are not atomic exclusion.
-        guard try read(rotationIntentAccount) == nil else { throw KeychainError.invalidSecret }
+        guard try read(rotationIntentAccount) == nil, try !rotationRecordExists(rotationDispatchAccount) else { throw KeychainError.invalidSecret }
         let receipt = try IdentityRotationStagePolicy.stage(
             binding: binding,
             readActivePublicKey: {
-                guard try read(rotationIntentAccount) == nil else { throw KeychainError.invalidSecret }
+                guard try read(rotationIntentAccount) == nil, try !rotationRecordExists(rotationDispatchAccount) else { throw KeychainError.invalidSecret }
                 return try rotationActivePublicKey(binding: binding)
             },
             readStage: { try read(rotationStageAccount) },
@@ -534,7 +571,7 @@ enum SharedKeychain {
                 }
             }
         )
-        guard try read(rotationIntentAccount) == nil else { throw KeychainError.invalidSecret }
+        guard try read(rotationIntentAccount) == nil, try !rotationRecordExists(rotationDispatchAccount) else { throw KeychainError.invalidSecret }
         return receipt
     }
 
