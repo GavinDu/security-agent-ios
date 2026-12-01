@@ -36,7 +36,8 @@ enum PeerPSKBindingPolicy {
         let presharedKey: Data
     }
 
-    enum StageError: Error, Equatable { case invalidInput, conflict, missingWinner }
+    enum StageError: Error, Equatable { case invalidInput, conflict, missingWinner, alreadyStaged }
+    enum StageMode: Equatable { case exactRetry, freshEnvelope }
     struct StageReceipt: Equatable, Sendable {
         let serverPublicKey: String
         let requirement: PeerPSKRequirement
@@ -47,7 +48,7 @@ enum PeerPSKBindingPolicy {
     /// The staging account is never selected by transport. No secret receipt,
     /// committed key replacement, profile mutation, or remote proof.
     static func stageInitial(serverPublicKey: String, requirement: PeerPSKRequirement,
-                             secret: Data, verifyLocalState: () throws -> Void,
+                             secret: Data, mode: StageMode = .exactRetry, verifyLocalState: () throws -> Void,
                              readStage: () throws -> Data?,
                              insertIfAbsent: (Data) throws -> Void) throws -> StageReceipt {
         let expected = try expectedStageRecord(serverPublicKey: serverPublicKey,
@@ -55,6 +56,7 @@ enum PeerPSKBindingPolicy {
         try verifyLocalState()
         if let existing = try readStage() {
             guard existing == expected else { throw StageError.conflict }
+            guard mode != .freshEnvelope else { throw StageError.alreadyStaged }
         } else {
             try verifyLocalState()
             try insertIfAbsent(expected)
