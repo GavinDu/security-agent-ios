@@ -57,9 +57,15 @@ class VerifiedEnrollmentClaimBoundaryTests(unittest.TestCase):
         store = (ROOT / "Shared/SecretStore.swift").read_text()
         wrapper = store.split("static func recoverEnrollmentClaimEvidence", 1)[1].split("static func acquireCredentialLifetimeLease", 1)[0]
         for token in ("acquireCredentialMutationLease()", "withExtendedLifetime(lease)",
-                      "expected.requestID.uuidString.lowercased()", "freshnessPin(server:",
-                      "SecItemCopyMatching", "kSecAttrSynchronizable as String] = false"):
+                      "scope.requestID.uuidString.lowercased()", "freshnessPin(server:",
+                      "EnrollmentOwnerIntentPolicy.recoverClaim(", "readDeviceOnlyEnrollmentPin(intentAccount)",
+                      "readDeviceOnlyEnrollmentPin(claimAccount)"):
             self.assertIn(token, wrapper)
+        reader = store.split("private static func readDeviceOnlyEnrollmentPin", 1)[1].split("static func installEnrollmentSigningPin", 1)[0]
+        for token in ("SecItemCopyMatching", "kSecAttrSynchronizable as String] = false"):
+            self.assertIn(token, reader)
+        for forbidden in ("SecItemAdd(", "SecItemUpdate(", "SecItemDelete("):
+            self.assertNotIn(forbidden, reader)
         for forbidden in ("SecItemAdd(", "SecItemUpdate(", "SecItemDelete(", "SharedProfileStore.save("):
             self.assertNotIn(forbidden, wrapper)
         for path in (ROOT / "ios").rglob("*.swift"):

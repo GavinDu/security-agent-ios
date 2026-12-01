@@ -419,30 +419,20 @@ enum SharedKeychain {
         })
     }
 
-    /// Historical receipt evidence only, before address activation. The
-    /// caller must supply independently recovered exact owner intent.
-    /// Reuse both credential locks, current local profile/identity and
-    /// independent pin; do not create a claim or mutate any state.
-    static func recoverEnrollmentClaimEvidence(expected: MacEnrollmentAddressReceipt.Expected)
-        throws -> VerifiedEnrollmentReceiptPolicy.RecoveredEvidence {
+    /// Historical receipt evidence only. Derive exact context from the
+    /// independently scoped durable intent and verify both records under
+    /// one lease. No writes, new dispatch, claim or native activation.
+    static func recoverEnrollmentClaimEvidence(scope: EnrollmentOwnerIntentPolicy.Scope)
+        throws -> EnrollmentOwnerIntentPolicy.RecoveredClaim {
         let lease = try acquireCredentialMutationLease()
         defer { withExtendedLifetime(lease) {} }
-        let account = "wireguard.enrollment.claim.v1." + expected.requestID.uuidString.lowercased()
-        return try VerifiedEnrollmentReceiptPolicy.recoverEvidence(expected: expected,
-            readPersistedPin: {
-                try freshnessPin(server: expected.serverPublicKey, client: expected.clientPublicKey)
-            }, readClaim: {
-                var q = try query(account)
-                q[kSecAttrSynchronizable as String] = false
-                q[kSecReturnData as String] = true
-                q[kSecMatchLimit as String] = kSecMatchLimitOne
-                var item: CFTypeRef?
-                let status = SecItemCopyMatching(q as CFDictionary, &item)
-                if status == errSecItemNotFound { return nil }
-                guard status == errSecSuccess else { throw KeychainError.osStatus(status) }
-                guard let data = item as? Data else { throw KeychainError.invalidSecret }
-                return data
-            })
+        let suffix = scope.requestID.uuidString.lowercased()
+        let intentAccount = "wireguard.enrollment.intent.v1." + suffix
+        let claimAccount = "wireguard.enrollment.claim.v1." + suffix
+        return try EnrollmentOwnerIntentPolicy.recoverClaim(scope: scope,
+            readPin: { try freshnessPin(server: scope.serverPublicKey, client: scope.clientPublicKey) },
+            readIntent: { try readDeviceOnlyEnrollmentPin(intentAccount) },
+            readClaim: { try readDeviceOnlyEnrollmentPin(claimAccount) })
     }
 
     /// Shared App Group lifetime exclusion for participating tunnel and
