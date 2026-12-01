@@ -309,6 +309,20 @@ enum SharedKeychain {
         })
     }
 
+    /// Exact authorized SAPF exchange for a future trusted transport owner.
+    /// Context and daemon generation come from independent authorization,
+    /// never the response. No live endpoint or profile activation.
+    static func verifyAuthorizedEnrollmentStream(session: EnrollmentReceiptFreshnessSession,
+        expected: MacEnrollmentAddressReceipt.Expected, daemonGeneration: UUID,
+        send: @Sendable (Data, ContinuousClock.Instant) async throws -> Void,
+        read: @Sendable (Int, ContinuousClock.Instant) async throws -> Data?)
+        async throws -> VerifiedEnrollmentReceiptPolicy.Verified {
+        try await session.verifyAuthorizedStream(expected: expected, daemonGeneration: daemonGeneration,
+            send: send, read: read, readPersistedPin: {
+                try freshnessPin(server: expected.serverPublicKey, client: expected.clientPublicKey)
+            })
+    }
+
     /// Future authenticated client transaction owner only. No UI or tunnel
     /// caller. The independently pinned signing identity and expected
     /// receipt context must already have been established out of band.

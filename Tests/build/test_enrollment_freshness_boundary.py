@@ -31,3 +31,15 @@ class EnrollmentFreshnessBoundaryTests(unittest.TestCase):
         self.assertIn("session.verifyStream(send: send, read: read", store)
         for path in (ROOT / "ios").rglob("*.swift"):
             self.assertNotIn("verifyFreshEnrollmentStream(", path.read_text())
+
+    def test_authorized_stream_binds_exact_owner_request_and_expected_receipt(self):
+        source = (ROOT / "Shared/EnrollmentReceiptFreshnessPolicy.swift").read_text()
+        authorized = source.split("func verifyAuthorizedStream(", 1)[1].split("private func checkStreamTime()", 1)[0]
+        for token in ("expected.requestID == challenge.requestID", "MacPeerOwnerRequestFrame.encodeFreshness(",
+                      "expectedRevision: expected.revision - 1", "nonce: challenge.nonce",
+                      "try checkStreamTime()", "verified.matches(expected)"):
+            self.assertIn(token, authorized)
+        store = (ROOT / "Shared/SecretStore.swift").read_text()
+        self.assertIn("session.verifyAuthorizedStream(expected: expected", store)
+        for path in (ROOT / "ios").rglob("*.swift"):
+            self.assertNotIn("verifyAuthorizedEnrollmentStream(", path.read_text())

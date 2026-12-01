@@ -370,4 +370,81 @@ final class EnrollmentReceiptFreshnessTests: XCTestCase {
             } catch EnrollmentReceiptFreshnessSession.Failure.spent {}
         }
     }
+
+    private func authorizedFixture(_ challenge: EnrollmentReceiptFreshnessSession.Challenge)
+        throws -> (MacEnrollmentAddressReceipt.Expected, Data) {
+        let signed = try response(challenge)
+        // Fixture alone derives expected context from the synthetic receipt.
+        // Production must obtain it independently from the trusted owner.
+        let receipt = try XCTUnwrap(MacEnrollmentAddressReceipt.decodeUntrusted(signed.receipt))
+        let payload = try XCTUnwrap(EnrollmentFreshnessResponseWire(grantBytes: signed.grant,
+            grantSignature: signed.grantSignature, receiptBytes: signed.receipt,
+            receiptSignature: signed.receiptSignature).canonicalBytes())
+        var length = UInt32(payload.count).bigEndian
+        return (MacSignedEnrollmentReceipt.expected(receipt),
+                withUnsafeBytes(of: &length) { Data($0) } + payload)
+    }
+
+    func testAuthorizedStreamSendsExactSAPFAndAcceptsOnlyExpectedReceipt() async throws {
+        let attempt = try session()
+        let challenge = await attempt.challenge
+        let (expected, frame) = try authorizedFixture(challenge)
+        let generation = UUID()
+        let wire = try XCTUnwrap(MacPeerOwnerRequestFrame.encodeFreshness(
+            requestID: expected.requestID, daemonGeneration: generation, rosterEpoch: expected.rosterEpoch,
+            expectedRevision: expected.revision - 1, serverPublicKey: expected.serverPublicKey,
+            clientPublicKey: expected.clientPublicKey, nonce: challenge.nonce))
+        XCTAssertEqual(wire.count, 161)
+        let reader = ChunkReader(frame)
+        let verified = try await attempt.verifyAuthorizedStream(expected: expected, daemonGeneration: generation,
+            send: { bytes, _ in XCTAssertEqual(bytes, wire) },
+            read: { count, deadline in await reader.read(count, deadline) },
+            readPersistedPin: { self.pin })
+        XCTAssertTrue(verified.matches(expected))
+    }
+
+    func testAuthorizedStreamRejectsValidSignedButSubstitutedOwnerContext() async throws {
+        for mode in 0..<4 {
+            let attempt = try session()
+            let (original, frame) = try authorizedFixture(await attempt.challenge)
+            let expected = MacEnrollmentAddressReceipt.Expected(requestID: original.requestID,
+                transactionID: mode == 0 ? UUID() : original.transactionID,
+                serverPublicKey: original.serverPublicKey, clientPublicKey: original.clientPublicKey,
+                rosterEpoch: mode == 1 ? UUID() : original.rosterEpoch,
+                revision: mode == 2 ? original.revision + 1 : original.revision,
+                slot: mode == 3 ? 3 : original.slot)
+            let reader = ChunkReader(frame)
+            do {
+                _ = try await attempt.verifyAuthorizedStream(expected: expected, daemonGeneration: UUID(),
+                    send: { _, _ in }, read: { count, deadline in await reader.read(count, deadline) },
+                    readPersistedPin: { self.pin })
+                XCTFail("substituted owner context accepted")
+            } catch EnrollmentReceiptFreshnessSession.Failure.wrongGrant {}
+            do {
+                _ = try await attempt.verifyAuthorizedStream(expected: original, daemonGeneration: UUID(),
+                    send: { _, _ in XCTFail("spent attempt sent") }, read: { _, _ in nil },
+                    readPersistedPin: { self.pin })
+                XCTFail("attempt reused")
+            } catch EnrollmentReceiptFreshnessSession.Failure.spent {}
+        }
+    }
+
+    func testAuthorizedStreamRejectsInvalidGenerationBeforeAnyIO() async throws {
+        let attempt = try session()
+        let (expected, _) = try authorizedFixture(await attempt.challenge)
+        let zero = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000000"))
+        do {
+            _ = try await attempt.verifyAuthorizedStream(expected: expected, daemonGeneration: zero,
+                send: { _, _ in XCTFail("invalid generation sent") },
+                read: { _, _ in XCTFail("invalid generation read"); return nil },
+                readPersistedPin: { XCTFail("invalid generation pin"); return self.pin })
+            XCTFail("invalid generation accepted")
+        } catch EnrollmentReceiptFreshnessSession.Failure.invalidIntent {}
+        do {
+            _ = try await attempt.verifyAuthorizedStream(expected: expected, daemonGeneration: UUID(),
+                send: { _, _ in XCTFail("spent attempt sent") }, read: { _, _ in nil },
+                readPersistedPin: { self.pin })
+            XCTFail("attempt reused")
+        } catch EnrollmentReceiptFreshnessSession.Failure.spent {}
+    }
 }
