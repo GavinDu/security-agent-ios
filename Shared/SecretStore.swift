@@ -146,12 +146,18 @@ enum SharedKeychain {
     /// Both cooperating credential locks and clear preference journal are
     /// mandatory. No network dispatch, claim or profile activation.
     static func persistEnrollmentOwnerIntent(expected: MacEnrollmentAddressReceipt.Expected,
-        daemonGeneration: UUID) throws -> EnrollmentOwnerIntentPolicy.Recovered {
+        daemonGeneration: UUID, mode: EnrollmentOwnerIntentPolicy.Mode = .historicalOrInsert)
+        throws -> EnrollmentOwnerIntentPolicy.Recovered {
         let lease = try acquireCredentialMutationLease()
         defer { withExtendedLifetime(lease) {} }
         let account = "wireguard.enrollment.intent.v1." + expected.requestID.uuidString.lowercased()
+        if mode == .freshExchange {
+            let claimAccount = "wireguard.enrollment.claim.v1." + expected.requestID.uuidString.lowercased()
+            guard try readDeviceOnlyEnrollmentPin(claimAccount) == nil
+                else { throw EnrollmentOwnerIntentPolicy.Failure.alreadyReserved }
+        }
         return try EnrollmentOwnerIntentPolicy.persist(expected: expected, daemonGeneration: daemonGeneration,
-            readPin: { try freshnessPin(server: expected.serverPublicKey, client: expected.clientPublicKey) },
+            mode: mode, readPin: { try freshnessPin(server: expected.serverPublicKey, client: expected.clientPublicKey) },
             readIntent: { try readDeviceOnlyEnrollmentPin(account) },
             insertIfAbsent: { bytes in
                 var q = try query(account)
@@ -159,6 +165,9 @@ enum SharedKeychain {
                 q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
                 q[kSecAttrSynchronizable as String] = false
                 let status = SecItemAdd(q as CFDictionary, nil)
+                if mode == .freshExchange && status == errSecDuplicateItem {
+                    throw EnrollmentOwnerIntentPolicy.Failure.alreadyReserved
+                }
                 guard status == errSecSuccess || status == errSecDuplicateItem else {
                     throw KeychainError.osStatus(status)
                 }
@@ -335,7 +344,10 @@ enum SharedKeychain {
         read: @Sendable (Int, ContinuousClock.Instant) async throws -> Data?)
         async throws -> VerifiedEnrollmentReceiptPolicy.Claim {
         try Task.checkCancellation()
-        let intent = try persistEnrollmentOwnerIntent(expected: expected, daemonGeneration: daemonGeneration)
+        // Existing or ambiguous reservations are recovery-only; do not create
+        // a second stream for the same independently authorized request.
+        let intent = try persistEnrollmentOwnerIntent(expected: expected, daemonGeneration: daemonGeneration,
+            mode: .freshExchange)
         let session = try beginEnrollmentFreshness(requestID: expected.requestID,
             server: expected.serverPublicKey, client: expected.clientPublicKey)
         return try await session.verifyAuthorizedAndClaim(expected: intent.expected,

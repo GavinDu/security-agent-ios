@@ -40,3 +40,14 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         self.assertIn("try checkStreamTime()", method.split("try claim(verified)", 1)[1])
         for path in (ROOT / "ios").rglob("*.swift"):
             self.assertNotIn("completeAuthorizedEnrollmentClaim(", path.read_text())
+
+    def test_fresh_exchange_reservation_refuses_existing_claim_or_duplicate_intent(self):
+        source = (ROOT / "Shared/SecretStore.swift").read_text()
+        persist = source.split("static func persistEnrollmentOwnerIntent", 1)[1].split("static func recoverEnrollmentOwnerIntent", 1)[0]
+        self.assertLess(persist.index("acquireCredentialMutationLease()"), persist.index("readDeviceOnlyEnrollmentPin(claimAccount)"))
+        self.assertLess(persist.index("readDeviceOnlyEnrollmentPin(claimAccount)"), persist.index("EnrollmentOwnerIntentPolicy.persist("))
+        self.assertIn("mode == .freshExchange && status == errSecDuplicateItem", persist)
+        entry = source.split("static func completeAuthorizedEnrollmentClaim", 1)[1].split("private static func claimVerifiedEnrollmentReceipt", 1)[0]
+        self.assertLess(entry.index("mode: .freshExchange"), entry.index("beginEnrollmentFreshness("))
+        policy = (ROOT / "Shared/EnrollmentOwnerIntentPolicy.swift").read_text()
+        self.assertIn("guard mode != .freshExchange else { throw Failure.alreadyReserved }", policy)

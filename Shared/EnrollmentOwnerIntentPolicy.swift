@@ -7,8 +7,9 @@ import Foundation
 enum EnrollmentOwnerIntentPolicy {
     typealias Expected = MacEnrollmentAddressReceipt.Expected
     enum Failure: Error, Equatable {
-        case invalidContext, missingIntent, conflictingIntent, pinChanged
+        case invalidContext, missingIntent, conflictingIntent, pinChanged, alreadyReserved
     }
+    enum Mode: Equatable { case historicalOrInsert, freshExchange }
     struct Scope: Equatable, Sendable {
         let requestID: UUID
         let serverPublicKey: String
@@ -73,7 +74,10 @@ enum EnrollmentOwnerIntentPolicy {
 
     /// Insert-only per request. Exact retry is evidence of persisted
     /// intent, not permission to send again or assume current authority.
+    /// Fresh exchange requires a newly inserted reservation. Its storage
+    /// adapter must throw on a duplicate or ambiguous insertion.
     static func persist(expected: Expected, daemonGeneration: UUID,
+                        mode: Mode = .historicalOrInsert,
                         readPin: () throws -> Data,
                         readIntent: () throws -> Data?,
                         insertIfAbsent: (Data) throws -> Void) throws -> Recovered {
@@ -89,6 +93,7 @@ enum EnrollmentOwnerIntentPolicy {
         let bytes = try canonical(record, pin: pin)
         if let existing = try readIntent() {
             guard existing == bytes else { throw Failure.conflictingIntent }
+            guard mode != .freshExchange else { throw Failure.alreadyReserved }
         } else {
             guard try readPin() == pin else { throw Failure.pinChanged }
             try insertIfAbsent(bytes)
