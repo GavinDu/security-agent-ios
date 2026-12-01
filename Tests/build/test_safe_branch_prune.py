@@ -93,6 +93,44 @@ class SafeBranchPrunePolicyTests(unittest.TestCase):
             modify(args)
             self.assertFalse(eligible(*args, history_proof(), "b" * 40))
 
+    def test_historical_full_tree_and_merge_ancestry_required(self):
+        args = setup()
+        merge_sha, main_sha, tree_sha = "d" * 40, "b" * 40, "e" * 40
+        args[1]["merge_commit_sha"] = merge_sha
+        args[3]["tree"][0]["sha"] = "later-main"
+        args[4]["sha"] = tree_sha
+        historical = deepcopy(args[4])
+        proof = history_proof(merge_sha, main_sha)
+        self.assertFalse(eligible(*args))
+        self.assertTrue(eligible(*args, None, main_sha, historical, proof))
+        for bad_tree in ({**historical, "sha": "f" * 40},
+                         {**historical, "truncated": True},
+                         {**historical, "sha": None}, None):
+            self.assertFalse(eligible(*args, None, main_sha, bad_tree, proof))
+        self.assertFalse(eligible(*args, None, main_sha, historical, history_proof()))
+        self.assertFalse(eligible(*args, None, main_sha, historical, None))
+        args[1]["merge_commit_sha"] = "f" * 40
+        self.assertFalse(eligible(*args, None, main_sha, historical, proof))
+
+    def test_historical_proof_preserves_other_safeguards(self):
+        for mutate in (
+            lambda a: a[1].update(merged_at=None),
+            lambda a: a[1]["head"]["repo"].update(full_name="other/repo"),
+            lambda a: a[2]["object"].update(sha="c" * 40),
+            lambda a: a[6].append({"number": 99}),
+            lambda a: a[4].update(truncated=True),
+            lambda a: a[5].clear(),
+            lambda a: a[4]["tree"].append({"path": "unique.swift", "type": "blob", "sha": "4"}),
+        ):
+            args = setup()
+            args[1]["merge_commit_sha"] = "d" * 40
+            args[3]["tree"][0]["sha"] = "later-main"
+            args[4]["sha"] = "e" * 40
+            historical = deepcopy(args[4])
+            mutate(args)
+            self.assertFalse(eligible(*args, None, "b" * 40, historical,
+                                      history_proof("d" * 40, "b" * 40)))
+
     def test_squash_merged_branch_safe_even_after_main_has_advanced(self):
         self.assertTrue(eligible(*setup()))
 
