@@ -56,6 +56,23 @@ final class EnrollmentBoundedConnectionTests: XCTestCase {
         await fulfillment(of: [closed], timeout: 2)
     }
 
+    func testExplicitCloseWhileReadSuspendedWakesWaiter() async throws {
+        let started = expectation(description: "read started")
+        let closed = expectation(description: "closed exactly once")
+        closed.assertForOverFulfill = true
+        let connection = EnrollmentBoundedConnection(send: { _, done in done(.success(())) },
+            read: { _, _ in started.fulfill() }, close: { closed.fulfill() })
+        let end = deadline()
+        try await connection.send(Data(repeating: 0, count: 161), deadline: end)
+        let task = Task { try await connection.read(4, deadline: end) }
+        await fulfillment(of: [started], timeout: 2)
+        connection.close()
+        connection.close()
+        do { _ = try await task.value; XCTFail("closed read succeeded") }
+        catch EnrollmentBoundedConnection.Failure.closed {}
+        await fulfillment(of: [closed], timeout: 2)
+    }
+
     func testEmptyNonEOFAndOverReturningReadAreTerminal() async throws {
         for data in [Data(), Data(repeating: 0, count: 5)] {
             let connection = EnrollmentBoundedConnection(send: { _, done in done(.success(())) },

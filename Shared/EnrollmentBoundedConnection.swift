@@ -96,6 +96,10 @@ actor EnrollmentBoundedConnection {
         try Task.checkCancellation()
         guard ContinuousClock().now < deadline else { throw Failure.timedOut }
         let once = EnrollmentIOOnce<T>()
+        guard closer.installWaiter({ once.finish(.failure(Failure.closed)) }) else {
+            throw Failure.closed
+        }
+        defer { closer.clearWaiter() }
         let timer = Task {
             do {
                 try await ContinuousClock().sleep(until: deadline)
@@ -126,18 +130,32 @@ actor EnrollmentBoundedConnection {
 private final class EnrollmentConnectionCloser: @unchecked Sendable {
     private let lock = NSLock()
     private var closed = false
+    private var waiter: (@Sendable () -> Void)?
     private let cancel: @Sendable () -> Void
     init(_ cancel: @escaping @Sendable () -> Void) { self.cancel = cancel }
     var isClosed: Bool {
         lock.lock(); defer { lock.unlock() }
         return closed
     }
+    func installWaiter(_ callback: @escaping @Sendable () -> Void) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard !closed, waiter == nil else { return false }
+        waiter = callback
+        return true
+    }
+    func clearWaiter() {
+        lock.lock(); defer { lock.unlock() }
+        waiter = nil
+    }
     func close() {
         lock.lock()
         guard !closed else { lock.unlock(); return }
         closed = true
+        let pending = waiter
+        waiter = nil
         lock.unlock()
         cancel()
+        pending?()
     }
 }
 
