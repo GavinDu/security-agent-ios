@@ -222,6 +222,37 @@ actor EnrollmentReceiptFreshnessSession {
             readPersistedPin: readPersistedPin)
     }
 
+    /// Bind a single-use stream to independently authorized owner context.
+    /// SAPF is public framing, not client authentication. The transport
+    /// owner must already have authenticated the channel and authorization.
+    /// No arbitrary generation, slot, revision or transaction from the
+    /// reply can replace the expected committed enrollment.
+    func verifyAuthorizedStream(expected: MacEnrollmentAddressReceipt.Expected,
+        daemonGeneration: UUID,
+        send: @Sendable (Data, ContinuousClock.Instant) async throws -> Void,
+        read: @Sendable (Int, ContinuousClock.Instant) async throws -> Data?,
+        readPersistedPin: () throws -> Data
+    ) async throws -> VerifiedEnrollmentReceiptPolicy.Verified {
+        let verified = try await verifyStream(send: { challenge, deadline in
+            guard expected.requestID == challenge.requestID,
+                  expected.serverPublicKey == challenge.serverPublicKey,
+                  expected.clientPublicKey == challenge.clientPublicKey,
+                  EnrollmentFreshnessGrant.nonzero(expected.transactionID),
+                  expected.revision > 0, (2...254).contains(Int(expected.slot)),
+                  let frame = MacPeerOwnerRequestFrame.encodeFreshness(
+                    requestID: expected.requestID, daemonGeneration: daemonGeneration,
+                    rosterEpoch: expected.rosterEpoch, expectedRevision: expected.revision - 1,
+                    serverPublicKey: expected.serverPublicKey, clientPublicKey: expected.clientPublicKey,
+                    nonce: challenge.nonce)
+                  else { throw Failure.invalidIntent }
+            try await send(frame, deadline)
+        }, read: read, readPersistedPin: readPersistedPin)
+        // Actor reentrancy may allow abandonment at the inner async return.
+        try checkStreamTime()
+        guard verified.matches(expected) else { throw Failure.wrongGrant }
+        return verified
+    }
+
     private func checkStreamTime() throws {
         guard !abandoned else { throw Failure.spent }
         guard now() < deadline, !Task.isCancelled else { throw Failure.expired }

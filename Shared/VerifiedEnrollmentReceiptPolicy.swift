@@ -27,6 +27,9 @@ enum VerifiedEnrollmentReceiptPolicy {
         var requestID: UUID { receipt.requestID }
         var serverPublicKey: String { receipt.serverPublicKey }
         var clientPublicKey: String { receipt.clientPublicKey }
+        func matches(_ expected: MacEnrollmentAddressReceipt.Expected) -> Bool {
+            receipt.matchesUntrustedContext(expected)
+        }
     }
 
     /// A successful insert is a claim, not proof of a native profile commit.

@@ -136,7 +136,19 @@ import Foundation
         let backend = adapter()
         let initial = try backend.observe()
         let adapterWire = try backend.signAndVerify(initial: initial)
-        let adapterVerified = try await adapterSession.verifyWire(adapterWire, readPersistedPin: { pin })
+        // The client context comes from the independently authorized plan,
+        // not the signed response. Run the actual client SAPF adapter against
+        // the Mac journal/signature fixture and fragmented response framing.
+        let expected = MacEnrollmentAddressReceipt.Expected(requestID: request,
+            transactionID: plan.id, serverPublicKey: server, clientPublicKey: client,
+            rosterEpoch: prior.epoch, revision: prior.revision + 1, slot: plan.after[0].slot)
+        var length = UInt32(adapterWire.count).bigEndian
+        let reader = FragmentedReply(withUnsafeBytes(of: &length) { Data($0) } + adapterWire)
+        let adapterVerified = try await adapterSession.verifyAuthorizedStream(expected: expected,
+            daemonGeneration: lease.daemonGeneration,
+            send: { bytes, _ in precondition(bytes == authorizedFrame) },
+            read: { count, _ in await reader.next(count) }, readPersistedPin: { pin })
+        precondition(adapterVerified.matches(expected))
         precondition(adapterVerified.requestID == request && signCalls == 1)
         let finalObservation = try backend.observe()
         precondition(finalObservation == initial)
@@ -224,6 +236,18 @@ import Foundation
         MacPeerPublicInventory.decode(expectedServerKey: server, publicKeyOutput: Data((server + "\n").utf8),
             peersOutput: Data(peers.map { $0.publicKey + "\n" }.joined().utf8),
             allowedIPsOutput: Data(peers.map { $0.publicKey + "\t" + $0.ipv4CIDR + " " + $0.ipv6CIDR + "\n" }.joined().utf8))!
+    }
+
+    private actor FragmentedReply {
+        var bytes: Data
+        init(_ bytes: Data) { self.bytes = bytes }
+        func next(_ maximum: Int) -> Data? {
+            guard !bytes.isEmpty else { return nil }
+            let count = min(7, maximum, bytes.count)
+            let chunk = Data(bytes.prefix(count))
+            bytes.removeFirst(count)
+            return chunk
+        }
     }
 
     private actor Fixture: MacEnrollmentFreshnessOwner {
