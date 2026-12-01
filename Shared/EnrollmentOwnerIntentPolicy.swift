@@ -23,6 +23,54 @@ enum EnrollmentOwnerIntentPolicy {
             self.daemonGeneration = daemonGeneration
         }
     }
+    /// Historical only: cannot be passed to a fresh claim or activation.
+    struct RecoveredClaim {
+        let intent: Recovered
+        let evidence: VerifiedEnrollmentReceiptPolicy.RecoveredEvidence
+        fileprivate init(intent: Recovered, evidence: VerifiedEnrollmentReceiptPolicy.RecoveredEvidence) {
+            self.intent = intent
+            self.evidence = evidence
+        }
+    }
+
+    /// The caller holds a single cooperative credential mutation lease.
+    /// Freeze the exact pin and both canonical records across verification;
+    /// a missing claim is unresolved, not authorization to dispatch again.
+    static func recoverClaim(scope: Scope, readPin: () throws -> Data,
+                             readIntent: () throws -> Data?,
+                             readClaim: () throws -> Data?) throws -> RecoveredClaim {
+        let pin = try readPin()
+        func stablePin() throws -> Data {
+            guard try readPin() == pin else { throw Failure.pinChanged }
+            return pin
+        }
+        guard let intentBytes = try readIntent() else { throw Failure.missingIntent }
+        func stableIntent() throws -> Data? {
+            guard let current = try readIntent() else { throw Failure.missingIntent }
+            guard current == intentBytes else { throw Failure.conflictingIntent }
+            return current
+        }
+        let intent = try recover(scope: scope, readPin: stablePin, readIntent: stableIntent)
+        guard let claimBytes = try readClaim() else {
+            throw VerifiedEnrollmentReceiptPolicy.ClaimError.missingReadback
+        }
+        func stableClaim() throws -> Data? {
+            guard let current = try readClaim() else {
+                throw VerifiedEnrollmentReceiptPolicy.ClaimError.missingReadback
+            }
+            guard current == claimBytes else {
+                throw VerifiedEnrollmentReceiptPolicy.ClaimError.conflictingClaim
+            }
+            return current
+        }
+        let evidence = try VerifiedEnrollmentReceiptPolicy.recoverEvidence(
+            expected: intent.expected, readPersistedPin: stablePin, readClaim: stableClaim)
+        _ = try stableIntent()
+        _ = try stableClaim()
+        _ = try stablePin()
+        return RecoveredClaim(intent: intent, evidence: evidence)
+    }
+
     private struct Record: Codable {
         let version: Int
         let requestID: UUID
