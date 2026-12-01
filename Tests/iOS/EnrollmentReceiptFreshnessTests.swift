@@ -317,4 +317,57 @@ final class EnrollmentReceiptFreshnessTests: XCTestCase {
         } catch EnrollmentReceiptFreshnessSession.Failure.expired {}
     }
 
+
+    func testAbandonedAttemptNeverSendsOrVerifies() async throws {
+        let attempt = try session()
+        await attempt.abandon()
+        await attempt.abandon()
+        do {
+            _ = try await attempt.verifyStream(send: { _, _ in XCTFail("abandoned send") },
+                read: { _, _ in XCTFail("abandoned read"); return nil },
+                readPersistedPin: { XCTFail("abandoned pin read"); return self.pin })
+            XCTFail("abandoned attempt accepted")
+        } catch EnrollmentReceiptFreshnessSession.Failure.spent {}
+        let signed = try response(await attempt.challenge)
+        do {
+            _ = try await verify(attempt, signed)
+            XCTFail("abandonment bypassed by direct verifier")
+        } catch EnrollmentReceiptFreshnessSession.Failure.spent {}
+    }
+
+    func testAbandonmentDuringSuspendedSendRejectsBeforeRead() async throws {
+        let attempt = try session()
+        do {
+            _ = try await attempt.verifyStream(send: { _, _ in
+                await attempt.abandon()
+            }, read: { _, _ in XCTFail("read after abandon"); return nil },
+                readPersistedPin: { XCTFail("pin read after abandon"); return self.pin })
+            XCTFail("abandoned send accepted")
+        } catch EnrollmentReceiptFreshnessSession.Failure.spent {}
+    }
+
+    func testAbandonmentDuringReadAndEOFRejectsOtherwiseValidFrame() async throws {
+        for abandonAtEOF in [false, true] {
+            let attempt = try session()
+            let reader = try ChunkReader(streamFrame(await attempt.challenge))
+            do {
+                _ = try await attempt.verifyStream(send: { _, _ in }, read: { count, deadline in
+                    let chunk = await reader.read(count, deadline)
+                    if !abandonAtEOF || chunk == nil {
+                        await attempt.abandon()
+                    }
+                    return chunk
+                }, readPersistedPin: {
+                    XCTFail("abandoned frame reached pin lookup")
+                    return self.pin
+                })
+                XCTFail("abandoned frame accepted")
+            } catch EnrollmentReceiptFreshnessSession.Failure.spent {}
+            do {
+                _ = try await attempt.verifyStream(send: { _, _ in XCTFail("retry sent") },
+                    read: { _, _ in nil }, readPersistedPin: { self.pin })
+                XCTFail("abandoned stream retried")
+            } catch EnrollmentReceiptFreshnessSession.Failure.spent {}
+        }
+    }
 }
