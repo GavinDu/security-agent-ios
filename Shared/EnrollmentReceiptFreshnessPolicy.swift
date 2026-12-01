@@ -110,6 +110,7 @@ actor EnrollmentReceiptFreshnessSession {
     private let deadline: ContinuousClock.Instant
     private let now: () -> ContinuousClock.Instant
     private var spent = false
+    private var abandoned = false
 
     init(requestID: UUID, serverPublicKey: String, clientPublicKey: String,
          independentlyPinnedSigner: Data,
@@ -132,6 +133,15 @@ actor EnrollmentReceiptFreshnessSession {
         signer = independentlyPinnedSigner
         self.now = now
         deadline = now().advanced(by: .seconds(30))
+    }
+
+    /// Permanently invalidate the attempt when the trusted owner abandons
+    /// its intent (including while an injected transport is suspended).
+    /// The owner must also cancel/close the real transport. This cannot
+    /// retract evidence already returned before abandonment.
+    func abandon() {
+        abandoned = true
+        spent = true
     }
 
     /// Consume the session on ANY attempt, including malformed/expired
@@ -213,6 +223,7 @@ actor EnrollmentReceiptFreshnessSession {
     }
 
     private func checkStreamTime() throws {
+        guard !abandoned else { throw Failure.spent }
         guard now() < deadline, !Task.isCancelled else { throw Failure.expired }
     }
 
