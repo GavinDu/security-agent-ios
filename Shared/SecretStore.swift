@@ -339,10 +339,9 @@ enum SharedKeychain {
     /// No credential locks are held over network suspension. Claim
     /// revalidates the exact durable context under both local locks.
     static func completeAuthorizedEnrollmentClaim(expected: MacEnrollmentAddressReceipt.Expected,
-        daemonGeneration: UUID,
-        send: @Sendable (Data, ContinuousClock.Instant) async throws -> Void,
-        read: @Sendable (Int, ContinuousClock.Instant) async throws -> Data?)
+        daemonGeneration: UUID, connection: EnrollmentBoundedConnection)
         async throws -> VerifiedEnrollmentReceiptPolicy.Claim {
+        defer { connection.close() }
         try Task.checkCancellation()
         // Existing or ambiguous reservations are recovery-only; do not create
         // a second stream for the same independently authorized request.
@@ -351,7 +350,9 @@ enum SharedKeychain {
         let session = try beginEnrollmentFreshness(requestID: expected.requestID,
             server: expected.serverPublicKey, client: expected.clientPublicKey)
         return try await session.verifyAuthorizedAndClaim(expected: intent.expected,
-            daemonGeneration: intent.daemonGeneration, send: send, read: read,
+            daemonGeneration: intent.daemonGeneration,
+            send: { bytes, deadline in try await connection.send(bytes, deadline: deadline) },
+            read: { maximum, deadline in try await connection.read(maximum, deadline: deadline) },
             readPersistedPin: {
                 try freshnessPin(server: expected.serverPublicKey, client: expected.clientPublicKey)
             }, claim: { verified in
