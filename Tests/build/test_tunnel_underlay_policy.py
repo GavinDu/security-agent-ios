@@ -52,6 +52,24 @@ class TunnelUnderlayBoundaryTests(unittest.TestCase):
         self.assertNotIn("settings.ipv6Settings", settings)
         self.assertIn("Unapproved private split route accepted", SMOKE)
 
+    def test_enrollment_address_proposal_does_not_enable_live_activation(self):
+        plan = (ROOT / "Shared/EnrollmentAddressPlan.swift").read_text()
+        self.assertIn("claim: VerifiedEnrollmentReceiptPolicy.Claim", plan)
+        self.assertIn("claim.matches(expected)", plan)
+        self.assertIn("NativeProfileBindingPolicy.allowsStart(", plan)
+        self.assertIn("profile.publicProfileDigest() == priorProfileDigest", plan)
+        self.assertIn("(2...254).contains(Int(expected.slot))", plan)
+        self.assertNotIn("Codable {", plan)
+        self.assertNotIn("SharedProfileStore.save(", plan)
+        settings = TUNNEL.split("private func networkSettings(", 1)[1].split("private func connect(", 1)[0]
+        self.assertIn("enrollmentPlan: EnrollmentAddressPlan? = nil", settings)
+        self.assertIn("enrollmentPlan.ipv4Address(profile: profile, activePublicKey: activePublicKey,", settings)
+        self.assertIn("nativeMetadata: nativeMetadata", settings)
+        self.assertIn("guard activePublicKey == nil, nativeMetadata == nil", settings)
+        self.assertIn('address = "10.8.0.2"', settings)
+        self.assertIn('subnetMasks: ["255.255.255.255"]', settings)
+        self.assertEqual(TUNNEL.count("networkSettings(profile: profile, remoteHost: pinnedHost)"), 1)
+
     def test_ddns_is_resolved_only_during_fresh_start(self):
         start = TUNNEL.split("func start(profile: ServerProfile", 1)[1].split(
             "private func startResolved(", 1

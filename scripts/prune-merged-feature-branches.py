@@ -24,6 +24,7 @@ CANDIDATES = (
     ("feature/enrollment-scoped-recovery", 280),
     ("feature/psk-fresh-envelope-stage", 283),
     ("feature/enrollment-bounded-connection", 284),
+    ("feature/enrollment-address-plan", 290),
     ("feature/rotation-signed-outcome", 286),
     ("feature/psk-stage-acknowledgment", 285),
     ("feature/psk-installation-evidence", 291),
