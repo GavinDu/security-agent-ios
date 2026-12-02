@@ -25,6 +25,7 @@ CANDIDATES = (
     ("feature/enrollment-bounded-connection", 284),
     ("feature/rotation-signed-outcome", 286),
     ("feature/psk-stage-acknowledgment", 285),
+    ("feature/psk-installation-evidence", 291),
     ("fix/historical-merge-tree-prune", 282),
     ("feature/enrollment-authorized-request", 277),
     ("feature/rotation-dispatch-reservation", 276),
