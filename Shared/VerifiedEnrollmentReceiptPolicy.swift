@@ -40,7 +40,16 @@ enum VerifiedEnrollmentReceiptPolicy {
         let requestID: UUID
         let transactionID: UUID
         let reservation: MacPeerAddressReservation
+        private let receipt: MacEnrollmentAddressReceipt
+
+        /// Exact claim context, including server, epoch and revision. Do not
+        /// infer independent authorization from the claimed reservation.
+        func matches(_ expected: MacEnrollmentAddressReceipt.Expected) -> Bool {
+            receipt.matchesUntrustedContext(expected)
+        }
+
         fileprivate init(_ receipt: MacEnrollmentAddressReceipt) {
+            self.receipt = receipt
             requestID = receipt.requestID
             transactionID = receipt.transactionID
             reservation = receipt.publicReservation
