@@ -599,6 +599,49 @@ enum SharedKeychain {
             .publicKey.rawRepresentation.base64EncodedString()
     }
 
+    #if SECURITY_AGENT_PACKET_TUNNEL
+    /// Extension-only isolated codec custody. Both mutation leases remain
+    /// held until the codec is invalidated, even on throw. The trusted
+    /// synchronous owner may exchange bounded local protocol steps only;
+    /// do not suspend, block on network I/O, install routes or activate.
+    static func withRotationCandidateProbe(expected: IdentityRotationOutcomePolicy.Expected,
+        use: (BoringTunRotationProbe) throws -> Void) throws {
+        let lease = try acquireCredentialMutationLease()
+        defer { withExtendedLifetime(lease) {} }
+        let intent = expected.intent
+        let pin = try existingEnrollmentSigningPin(server: intent.binding.serverPublicKey,
+            client: intent.binding.activePublicKey)
+        guard let outcome = try readDeviceOnlyEnrollmentPin(rotationOutcomeAccount)
+            else { throw IdentityRotationOutcomePolicy.Failure.missingRecord }
+        func verifyOwner() throws {
+            try Task.checkCancellation()
+            _ = try IdentityRotationOutcomePolicy.recover(expected: expected, readPin: {
+                let current = try existingEnrollmentSigningPin(server: intent.binding.serverPublicKey,
+                    client: intent.binding.activePublicKey)
+                guard current == pin else { throw IdentityRotationOutcomePolicy.Failure.pinChanged }
+                return current
+            }, verifyReservation: { try verifyRotationDispatchUnderLease(intent) }, readRecord: {
+                guard let current = try readDeviceOnlyEnrollmentPin(rotationOutcomeAccount)
+                    else { throw IdentityRotationOutcomePolicy.Failure.missingRecord }
+                guard current == outcome else { throw IdentityRotationOutcomePolicy.Failure.conflictingRecord }
+                return current
+            })
+        }
+        try IdentityRotationStagePolicy.withCandidateSecret(binding: intent.binding,
+            expectedCandidatePublicKey: intent.candidatePublicKey,
+            readActivePublicKey: { try rotationActivePublicKey(binding: intent.binding) },
+            readStage: { try read(rotationStageAccount) }, derivePublicKey: { secret in
+                try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: secret)
+                    .publicKey.rawRepresentation.base64EncodedString()
+            }, verifyOwner: verifyOwner, use: { secret in
+                let probe = try BoringTunRotationProbe(privateKey: secret,
+                    serverKey: intent.binding.serverPublicKey)
+                defer { probe.invalidate() }
+                try use(probe)
+            })
+    }
+    #endif
+
     /// Record a signed historical candidate-enrollment assertion under the
     /// same lease as stage/intent/dispatch. No activation or remote mutation.
     static func persistRotationOutcome(expected: IdentityRotationOutcomePolicy.Expected,
