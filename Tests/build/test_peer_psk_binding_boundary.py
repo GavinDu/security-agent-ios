@@ -70,7 +70,7 @@ class PeerPSKBindingBoundaryTests(unittest.TestCase):
         source = (ROOT / "Shared/SecretStore.swift").read_text()
         entry = source.split("static func stageAuthenticatedInitialPSKEnvelope(", 1)[1].split("private static func stageInitialPreSharedKey(", 1)[0]
         self.assertIn("role: .recipient", entry)
-        self.assertIn("envelope.openAndStage(wire)", entry)
+        self.assertIn("envelope.openAndStageConfirmed(wire)", entry)
         self.assertIn("stageInitialPreSharedKey(", entry)
         stage = source.split("private static func stageInitialPreSharedKey(", 1)[1].split("static func recoverInitialPreSharedKey(", 1)[0]
         for token in ("acquireCredentialMutationLease()", "mode: .freshEnvelope", "Task.checkCancellation()", "status == errSecDuplicateItem", "StageError.alreadyStaged"):
@@ -82,3 +82,15 @@ class PeerPSKBindingBoundaryTests(unittest.TestCase):
         for directory in ("ios", "macos"):
             for path in (ROOT / directory).rglob("*.swift"):
                 self.assertNotIn("stageAuthenticatedInitialPSKEnvelope(", path.read_text())
+
+    def test_stage_confirmation_is_domain_separated_and_after_durable_stage(self):
+        source = (ROOT / "Shared/PeerPSKConfidentialEnvelope.swift").read_text()
+        confirmed = source.split("func openAndStageConfirmed(", 1)[1]
+        self.assertLess(confirmed.index("try stage(context.serverPublicKey"), confirmed.index("HMAC<SHA256>.authenticationCode"))
+        for token in ("confirmationKey(plaintext)", "confirmationMessage(wire)", "return StagedAcknowledgment"):
+            self.assertIn(token, confirmed)
+        verify = source.split("func verifyStagedAcknowledgment(", 1)[1].split("func openAndStage(", 1)[0]
+        self.assertLess(verify.index("pendingConfirmation = nil"), verify.index("HMAC<SHA256>.isValidAuthenticationCode"))
+        self.assertIn("confirmationMessage(pending.wire)", verify)
+        self.assertIn("security-agent/psk-stage-ack/client-to-server/v1", source)
+        self.assertNotIn("UserDefaults", source)

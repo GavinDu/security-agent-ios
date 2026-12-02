@@ -30,13 +30,25 @@ actor PeerPSKConfidentialEnvelope {
     }
 
     enum Role: Sendable { case issuer, recipient }
-    enum Failure: Error, Equatable { case invalidContext, wrongRole, spent, expired, invalidEnvelope, invalidSecret }
+    enum Failure: Error, Equatable { case invalidContext, wrongRole, spent, expired, invalidEnvelope, invalidSecret, invalidAcknowledgment }
     // ChaChaPoly combined: 12-byte nonce, 32-byte ciphertext, 16-byte tag.
     static let wireBytes = 60
     private let role: Role
     private let context: Context
     private let aad: Data
     private let key: SymmetricKey
+    // Distinct exporter-derived salt for proof of exact PSK possession.
+    private let confirmationSalt: Data
+    private var pendingConfirmation: (key: SymmetricKey, wire: Data)?
+    struct StagedAcknowledgment: Sendable {
+        let receipt: PeerPSKBindingPolicy.StageReceipt
+        // Confidential channel only, never QR, profile, logs or persistence.
+        let authenticationCode: Data
+        fileprivate init(receipt: PeerPSKBindingPolicy.StageReceipt, authenticationCode: Data) {
+            self.receipt = receipt
+            self.authenticationCode = authenticationCode
+        }
+    }
     private let deadline: ContinuousClock.Instant
     private let now: @Sendable () -> ContinuousClock.Instant
     private var spent = false
@@ -51,6 +63,10 @@ actor PeerPSKConfidentialEnvelope {
         self.aad = aad
         self.key = HKDF<SHA256>.deriveKey(inputKeyMaterial: authenticatedExporter,
             salt: context.challenge, info: aad, outputByteCount: 32)
+        let saltKey = HKDF<SHA256>.deriveKey(inputKeyMaterial: authenticatedExporter,
+            salt: context.challenge, info: Data("security-agent/psk-stage-ack/salt/v1".utf8) + aad,
+            outputByteCount: 32)
+        self.confirmationSalt = saltKey.withUnsafeBytes { Data($0) }
         self.now = now
         self.deadline = now().advanced(by: .seconds(30))
     }
@@ -75,7 +91,32 @@ actor PeerPSKConfidentialEnvelope {
         let wire = try ChaChaPoly.seal(secret, using: key, authenticating: aad).combined
         try checkTime()
         guard wire.count == Self.wireBytes else { throw Failure.invalidEnvelope }
+        pendingConfirmation = (confirmationKey(secret), wire)
         return wire
+    }
+
+    private func confirmationKey(_ secret: Data) -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: secret),
+            salt: confirmationSalt, info: Data("security-agent/psk-stage-ack/key/v1".utf8) + aad,
+            outputByteCount: 32)
+    }
+
+    private func confirmationMessage(_ wire: Data) -> Data {
+        Data("security-agent/psk-stage-ack/client-to-server/v1".utf8) + aad + wire
+    }
+
+    /// Verify once against the exact secret and ciphertext originally issued.
+    /// Not durable Mac staging, commit permission or proof of current liveness.
+    /// The trusted issuer must independently check its own durable stage.
+    func verifyStagedAcknowledgment(_ code: Data) throws -> PeerPSKBindingPolicy.StageReceipt {
+        guard role == .issuer, let pending = pendingConfirmation else { throw Failure.spent }
+        pendingConfirmation = nil
+        try checkTime()
+        guard code.count == 32, HMAC<SHA256>.isValidAuthenticationCode(code,
+            authenticating: confirmationMessage(pending.wire), using: pending.key)
+            else { throw Failure.invalidAcknowledgment }
+        try checkTime()
+        return .init(serverPublicKey: context.serverPublicKey, requirement: context.requirement)
     }
 
     /// Consume before parsing. Never return plaintext to the network/UI.
@@ -86,6 +127,14 @@ actor PeerPSKConfidentialEnvelope {
     func openAndStage(_ wire: Data,
                       stage: @Sendable (String, PeerPSKRequirement, Data) throws -> PeerPSKBindingPolicy.StageReceipt)
         throws -> PeerPSKBindingPolicy.StageReceipt {
+        try openAndStageConfirmed(wire, stage: stage).receipt
+    }
+
+    /// Emit proof only after the trusted staging callback reports exact
+    /// durable success. The proof is attempt-bound, not a commit receipt.
+    func openAndStageConfirmed(_ wire: Data,
+                      stage: @Sendable (String, PeerPSKRequirement, Data) throws -> PeerPSKBindingPolicy.StageReceipt)
+        throws -> StagedAcknowledgment {
         try consume(.recipient)
         guard wire.count == Self.wireBytes else { throw Failure.invalidEnvelope }
         let plaintext: Data
@@ -99,6 +148,9 @@ actor PeerPSKConfidentialEnvelope {
         guard receipt.serverPublicKey == context.serverPublicKey,
               receipt.requirement == context.requirement else { throw Failure.invalidEnvelope }
         try checkTime()
-        return receipt
+        let code = Data(HMAC<SHA256>.authenticationCode(for: confirmationMessage(wire),
+            using: confirmationKey(plaintext)))
+        try checkTime()
+        return StagedAcknowledgment(receipt: receipt, authenticationCode: code)
     }
 }
