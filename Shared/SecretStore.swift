@@ -529,10 +529,10 @@ enum SharedKeychain {
     /// This is local initial staging, never remote commit or activation.
     static func stageAuthenticatedInitialPSKEnvelope(_ wire: Data,
         context: PeerPSKConfidentialEnvelope.Context, authenticatedExporter: SymmetricKey)
-        async throws -> PeerPSKBindingPolicy.StageReceipt {
+        async throws -> PeerPSKConfidentialEnvelope.StagedAcknowledgment {
         let envelope = try PeerPSKConfidentialEnvelope(role: .recipient, context: context,
             authenticatedExporter: authenticatedExporter)
-        return try await envelope.openAndStage(wire) { server, requirement, secret in
+        return try await envelope.openAndStageConfirmed(wire) { server, requirement, secret in
             try stageInitialPreSharedKey(serverPublicKey: server, requirement: requirement, secret: secret)
         }
     }
