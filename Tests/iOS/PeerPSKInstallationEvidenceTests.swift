@@ -48,8 +48,12 @@ final class PeerPSKInstallationEvidenceTests: XCTestCase {
         let bytes = try P.canonicalAssertion(assertion), proof = try P.makeProof(assertion: assertion, secret: secret)
         let sig = try signer.signature(for: P.signingMessage(assertionBytes: bytes, proof: proof))
         let local = try stage(scope, secret: secret), other = try stage(scope, secret: Data(repeating: 18, count: 32))
+        // Even a valid signer cannot substitute a proof of a different PSK.
+        let otherProof = try P.makeProof(assertion: assertion, secret: Data(repeating: 18, count: 32))
+        let otherSignature = try signer.signature(for: P.signingMessage(assertionBytes: bytes, proof: otherProof))
         for (context, pin, stageBytes, wire, tag, signature) in [
             (scope, signer.publicKey.rawRepresentation, other, bytes, proof, sig),
+            (scope, signer.publicKey.rawRepresentation, local, bytes, otherProof, otherSignature),
             (scope, Curve25519.Signing.PrivateKey().publicKey.rawRepresentation, local, bytes, proof, sig),
             (expected(), signer.publicKey.rawRepresentation, local, bytes, proof, sig),
             (scope, signer.publicKey.rawRepresentation, local, bytes + Data([10]), proof, sig),

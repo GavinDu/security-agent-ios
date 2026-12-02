@@ -85,3 +85,22 @@ be recovered by the real owner. In-memory state is not durable anti-replay;
 actual authenticated channel establishment, unique attempt issuance and
 bilateral durable commit/fencing remain #21. Do not wire into production
 until those guarantees exist. Signed acceptance remains #263.
+
+
+## Signed Mac installation evidence (historical only)
+
+An independent expected context binds the server/client, transaction,
+daemon generation, roster epoch/revision and a 32-byte nonzero challenge.
+A canonical signed assertion is checked against the device-only Ed25519
+pin and a domain-separated HKDF/HMAC proof of the exact locally staged
+PSK. The assertion and proof are confidential control-plane data. A
+valid signer and wrong PSK proof are insufficient. The iOS adapter
+persists one device-only evidence record under both credential mutation
+leases and rereads the exact stage, pin and record. Duplicate/ambiguous
+inserts are recovery-only; the historical evidence type is not a commit
+capability. Evidence presence blocks ordinary startup even if the
+staging record is missing. No committed secret or profile is written.
+The Mac must still implement actual fenced daemon installation/readback,
+authenticated issuer and independent expectation issuance, and both
+endpoints must implement durable commit and crash recovery. A signature
+and PSK proof are not proof of current daemon state.
