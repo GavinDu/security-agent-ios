@@ -324,6 +324,14 @@ jobs:
           test -s "$CARGO_TARGET_DIR/release/libboringtun.so"
           python3 Tests/build/boringtun_ffi_smoke.py "$CARGO_TARGET_DIR/release/libboringtun.so"
           python3 Tests/build/boringtun_ffi_malformed.py "$CARGO_TARGET_DIR/release/libboringtun.so"
+          swiftc -swift-version 5 -import-objc-header ios/PacketTunnel/BoringTunBridge.h \
+            -Xcc -I"$PWD/Vendor/boringtun/boringtun/src" \
+            -L "$CARGO_TARGET_DIR/release" -lboringtun \
+            Shared/BoringTunKeyInputPolicy.swift Shared/BoringTunFFIDonePolicy.swift \
+            Shared/BoringTunPendingDrainPolicy.swift ios/PacketTunnel/BoringTunCodec.swift \
+            ios/PacketTunnel/BoringTunRotationProbe.swift Tests/build/boringtun_rotation_probe_smoke.swift \
+            -o "$RUNNER_TEMP/boringtun-rotation-probe-tests"
+          LD_LIBRARY_PATH="$CARGO_TARGET_DIR/release${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$RUNNER_TEMP/boringtun-rotation-probe-tests"
           nm -g "$CARGO_TARGET_DIR/release/libboringtun.a" | grep -Fq ' new_tunnel'
           nm -g "$CARGO_TARGET_DIR/release/libboringtun.a" | grep -Fq ' wireguard_tick'
           echo "Linux Rust C FFI exports verified; iPhone link is a separate check"
