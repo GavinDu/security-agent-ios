@@ -69,3 +69,18 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         self.assertIn("_ = try stableIntent()", combined)
         self.assertIn("_ = try stableClaim()", combined)
         self.assertIn("_ = try stablePin()", combined)
+
+    def test_actual_claim_boundary_requires_bounded_exclusive_connection(self):
+        source = (ROOT / "Shared/SecretStore.swift").read_text()
+        entry = source.split("static func completeAuthorizedEnrollmentClaim", 1)[1].split("private static func claimVerifiedEnrollmentReceipt", 1)[0]
+        self.assertIn("connection: EnrollmentBoundedConnection", entry)
+        self.assertIn("defer { connection.close() }", entry)
+        self.assertIn("connection.send(bytes, deadline: deadline)", entry)
+        self.assertIn("connection.read(maximum, deadline: deadline)", entry)
+        transport = (ROOT / "Shared/EnrollmentBoundedConnection.swift").read_text()
+        for token in ("NWConnection", "connection.cancel()", "ContinuousClock().sleep(until: deadline)",
+                      "withTaskCancellationHandler", "withCheckedThrowingContinuation",
+                      "beforeResume: { closer.close() }", "maximumLength: maximum"):
+            self.assertIn(token, transport)
+        self.assertNotIn("NWConnection(host:", transport)
+        self.assertNotIn("SecItem", transport)
