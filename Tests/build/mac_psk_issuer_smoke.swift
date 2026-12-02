@@ -50,7 +50,7 @@ struct MacPSKIssuerSmoke {
         catch MacPSKIssuerSession.Failure.spent {}
         let duplicate = try make(storage)
         do { _ = try await duplicate.prepare(); fatalError("duplicate staged") }
-        catch PeerPSKBindingPolicy.StageError.conflict {}
+        catch PeerPSKBindingPolicy.StageError.alreadyStaged {}
         precondition(storage.inserts == 1)
 
         let drift = Storage(), second = try make(drift)
@@ -75,6 +75,17 @@ struct MacPSKIssuerSmoke {
         do { _ = try await fourth.prepare(); fatalError("ambiguous retry accepted") }
         catch MacPSKIssuerSession.Failure.spent {}
         precondition(interrupted.inserts == 1)
+        final class Clock: @unchecked Sendable {
+            var value = ContinuousClock().now
+        }
+        let clock = Clock(), expired = Storage()
+        let fifth = try MacPSKIssuerSession(context: context, authenticatedExporter: exporter,
+            verifyOwner: {}, readStage: { expired.bytes }, insertIfAbsent: { try expired.insert($0) },
+            now: { clock.value })
+        clock.value = clock.value.advanced(by: .seconds(31))
+        do { _ = try await fifth.prepare(); fatalError("expired session staged secret") }
+        catch MacPSKIssuerSession.Failure.expired {}
+        precondition(expired.inserts == 0)
         print("Mac PSK issuer: durable stage before wire, exact acknowledgment, replay and interruption OK")
     }
 }

@@ -7,8 +7,10 @@ import CryptoKit
 /// Local staging and acknowledgment are not daemon PSK installation,
 /// bilateral commit or activation. No live network/UI caller.
 actor MacPSKIssuerSession {
-    enum Failure: Error, Equatable { case spent, changedStage, invalidReceipt }
+    enum Failure: Error, Equatable { case spent, changedStage, invalidReceipt, expired }
     private enum Phase { case initial, preparing, awaiting, terminal }
+    private let now: @Sendable () -> ContinuousClock.Instant
+    private let deadline: ContinuousClock.Instant
     private let context: PeerPSKConfidentialEnvelope.Context
     private let envelope: PeerPSKConfidentialEnvelope
     private let verifyOwner: @Sendable () throws -> Void
@@ -20,10 +22,13 @@ actor MacPSKIssuerSession {
     init(context: PeerPSKConfidentialEnvelope.Context, authenticatedExporter: SymmetricKey,
          verifyOwner: @escaping @Sendable () throws -> Void,
          readStage: @escaping @Sendable () throws -> Data?,
-         insertIfAbsent: @escaping @Sendable (Data) throws -> Void) throws {
+         insertIfAbsent: @escaping @Sendable (Data) throws -> Void,
+         now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock().now }) throws {
+        self.now = now
+        self.deadline = now().advanced(by: .seconds(30))
         self.context = context
         self.envelope = try PeerPSKConfidentialEnvelope(role: .issuer, context: context,
-            authenticatedExporter: authenticatedExporter)
+            authenticatedExporter: authenticatedExporter, now: now)
         self.verifyOwner = verifyOwner
         self.readStage = readStage
         self.insertIfAbsent = insertIfAbsent
@@ -31,7 +36,10 @@ actor MacPSKIssuerSession {
 
     private func checkOwner() throws {
         try Task.checkCancellation()
+        guard now() < deadline else { throw Failure.expired }
         try verifyOwner()
+        try Task.checkCancellation()
+        guard now() < deadline else { throw Failure.expired }
     }
 
     private func checkStage(_ expected: Data) throws {
@@ -48,6 +56,8 @@ actor MacPSKIssuerSession {
         phase = .preparing
         var success = false
         defer { if !success { phase = .terminal; frozenStage = nil } }
+        try checkOwner()
+        guard try readStage() == nil else { throw PeerPSKBindingPolicy.StageError.alreadyStaged }
         try checkOwner()
         let secret = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
         let receipt = try PeerPSKBindingPolicy.stageInitial(serverPublicKey: context.serverPublicKey,
