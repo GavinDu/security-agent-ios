@@ -15,6 +15,7 @@ enum SharedKeychain {
     private static let rotationOutcomeAccount = "iphone.rotation.outcome.v1"
     private static let pskStageAccount = "wireguard.preSharedKey.stage.v1"
     private static let pskInstallationEvidenceAccount = "wireguard.preSharedKey.installation-evidence.v1"
+    private static let pskInstallationIntentAccount = "wireguard.preSharedKey.installation-intent.v1"
 
     enum KeychainError: LocalizedError {
         case missingAccessGroup
@@ -224,7 +225,7 @@ enum SharedKeychain {
                   let profile = SharedProfileStore.load(),
                   profile.publicKey == confirmed.serverPublicKey, profile.requiredPSK == nil,
                   try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
-                  try read(pskStageAccount) == nil, try !rotationRecordExists(pskInstallationEvidenceAccount), try read(rotationStageAccount) == nil,
+                  try read(pskStageAccount) == nil, try !rotationRecordExists(pskInstallationEvidenceAccount), try !rotationRecordExists(pskInstallationIntentAccount), try read(rotationStageAccount) == nil,
                   try read(rotationIntentAccount) == nil, try !rotationRecordExists(rotationDispatchAccount), try !rotationRecordExists(rotationOutcomeAccount)
                   else { throw KeychainError.invalidSecret }
         }, readPin: {
@@ -282,7 +283,7 @@ enum SharedKeychain {
         guard active == client, let profile = SharedProfileStore.load(),
               profile.publicKey == server, profile.requiredPSK == nil,
               try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
-              try read(pskStageAccount) == nil, try !rotationRecordExists(pskInstallationEvidenceAccount), try read(rotationStageAccount) == nil,
+              try read(pskStageAccount) == nil, try !rotationRecordExists(pskInstallationEvidenceAccount), try !rotationRecordExists(pskInstallationIntentAccount), try read(rotationStageAccount) == nil,
               try read(rotationIntentAccount) == nil, try !rotationRecordExists(rotationDispatchAccount), try !rotationRecordExists(rotationOutcomeAccount)
               else { throw KeychainError.invalidSecret }
         return try existingEnrollmentSigningPin(server: server, client: client)
@@ -393,7 +394,7 @@ enum SharedKeychain {
                   try existingEnrollmentSigningPin(server: verified.serverPublicKey,
                     client: verified.clientPublicKey) == verified.signingPublicKey,
                   try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
-                  try read(pskStageAccount) == nil, try !rotationRecordExists(pskInstallationEvidenceAccount), try read(rotationStageAccount) == nil,
+                  try read(pskStageAccount) == nil, try !rotationRecordExists(pskInstallationEvidenceAccount), try !rotationRecordExists(pskInstallationIntentAccount), try read(rotationStageAccount) == nil,
                   try read(rotationIntentAccount) == nil, try !rotationRecordExists(rotationDispatchAccount), try !rotationRecordExists(rotationOutcomeAccount)
                   else { throw KeychainError.invalidSecret }
         }, readClaim: {
@@ -486,7 +487,7 @@ enum SharedKeychain {
 
     /// Presence-only query: the transport never receives staged secret bytes.
     private static func pskStageExists() throws -> Bool {
-        if try rotationRecordExists(pskInstallationEvidenceAccount) { return true }
+        if try rotationRecordExists(pskInstallationEvidenceAccount) || rotationRecordExists(pskInstallationIntentAccount) { return true }
         var q = try query(pskStageAccount)
         q[kSecReturnData as String] = false
         q[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -545,7 +546,7 @@ enum SharedKeychain {
                                         secret: Data) throws -> PeerPSKBindingPolicy.StageReceipt {
         let lease = try acquireCredentialMutationLease()
         defer { withExtendedLifetime(lease) {} }
-        guard try !rotationRecordExists(pskInstallationEvidenceAccount) else { throw KeychainError.pendingPSKProvisioning }
+        guard try !rotationRecordExists(pskInstallationEvidenceAccount), try !rotationRecordExists(pskInstallationIntentAccount) else { throw KeychainError.pendingPSKProvisioning }
         return try PeerPSKBindingPolicy.stageInitial(serverPublicKey: serverPublicKey,
             requirement: requirement, secret: secret, mode: .freshEnvelope,
             verifyLocalState: {
@@ -592,6 +593,42 @@ enum SharedKeychain {
               try read(rotationIntentAccount) == nil, try !rotationRecordExists(rotationDispatchAccount), try !rotationRecordExists(rotationOutcomeAccount) else { throw KeychainError.invalidSecret }
     }
 
+    /// Independent authenticated owner reserves the exact installation
+    /// expectation before receiving an assertion. No network I/O under the
+    /// lease, no redispatch or activation permission on success.
+    static func reservePSKInstallationIntent(expected: PeerPSKInstallationEvidencePolicy.Expected) throws {
+        let lease = try acquireCredentialMutationLease()
+        defer { withExtendedLifetime(lease) {} }
+        guard try !rotationRecordExists(pskInstallationEvidenceAccount) else { throw KeychainError.pendingPSKProvisioning }
+        try PeerPSKInstallationIntentPolicy.reserve(expected: expected, verifyLocalState: {
+            try Task.checkCancellation()
+            try verifyInitialPSKLocalState(serverPublicKey: expected.serverPublicKey, requirement: expected.requirement)
+        }, readPin: {
+            try existingEnrollmentSigningPin(server: expected.serverPublicKey, client: expected.requirement.clientPublicKey)
+        }, readStage: { try readDeviceOnlyEnrollmentPin(pskStageAccount) },
+        readIntent: { try readDeviceOnlyEnrollmentPin(pskInstallationIntentAccount) },
+        insertIfAbsent: { bytes in
+            var q = try query(pskInstallationIntentAccount)
+            q[kSecValueData as String] = bytes
+            q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            q[kSecAttrSynchronizable as String] = false
+            switch SecItemAdd(q as CFDictionary, nil) {
+            case errSecSuccess: return .inserted
+            case errSecDuplicateItem: return .alreadyExists
+            case let status: throw KeychainError.osStatus(status)
+            }
+        })
+    }
+
+    private static func verifyPSKInstallationIntentUnderLease(_ expected: PeerPSKInstallationEvidencePolicy.Expected) throws {
+        try PeerPSKInstallationIntentPolicy.verify(expected: expected, verifyLocalState: {
+            try verifyInitialPSKLocalState(serverPublicKey: expected.serverPublicKey, requirement: expected.requirement)
+        }, readPin: {
+            try existingEnrollmentSigningPin(server: expected.serverPublicKey, client: expected.requirement.clientPublicKey)
+        }, readStage: { try readDeviceOnlyEnrollmentPin(pskStageAccount) },
+        readIntent: { try readDeviceOnlyEnrollmentPin(pskInstallationIntentAccount) })
+    }
+
     /// Trusted owner only. Historical signed assertion and exact PSK proof;
     /// no remote dispatch, committed PSK, profile activation or stage deletion.
     static func persistPSKInstallationEvidence(expected: PeerPSKInstallationEvidencePolicy.Expected,
@@ -603,6 +640,7 @@ enum SharedKeychain {
             verifyLocalState: {
                 try Task.checkCancellation()
                 try verifyInitialPSKLocalState(serverPublicKey: expected.serverPublicKey, requirement: expected.requirement)
+                try verifyPSKInstallationIntentUnderLease(expected)
             }, readPin: {
                 try existingEnrollmentSigningPin(server: expected.serverPublicKey, client: expected.requirement.clientPublicKey)
             }, readStage: { try readDeviceOnlyEnrollmentPin(pskStageAccount) },
@@ -626,6 +664,7 @@ enum SharedKeychain {
         defer { withExtendedLifetime(lease) {} }
         return try PeerPSKInstallationEvidencePolicy.recover(expected: expected, verifyLocalState: {
             try verifyInitialPSKLocalState(serverPublicKey: expected.serverPublicKey, requirement: expected.requirement)
+            try verifyPSKInstallationIntentUnderLease(expected)
         }, readPin: {
             try existingEnrollmentSigningPin(server: expected.serverPublicKey, client: expected.requirement.clientPublicKey)
         }, readStage: { try readDeviceOnlyEnrollmentPin(pskStageAccount) },
@@ -638,7 +677,7 @@ enum SharedKeychain {
         guard let profile = SharedProfileStore.load(),
               profile.publicKey == binding.serverPublicKey, profile.requiredPSK == nil,
               try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
-              try read(pskStageAccount) == nil, try !rotationRecordExists(pskInstallationEvidenceAccount) else { throw KeychainError.invalidSecret }
+              try read(pskStageAccount) == nil, try !rotationRecordExists(pskInstallationEvidenceAccount), try !rotationRecordExists(pskInstallationIntentAccount) else { throw KeychainError.invalidSecret }
         return try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: existingIdentity())
             .publicKey.rawRepresentation.base64EncodedString()
     }

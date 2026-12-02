@@ -112,3 +112,21 @@ class PeerPSKBindingBoundaryTests(unittest.TestCase):
             self.assertIn(token, policy)
         for path in (ROOT / "ios").rglob("*.swift"):
             self.assertNotIn("persistPSKInstallationEvidence(", path.read_text())
+
+    def test_installation_evidence_requires_preexisting_independent_intent(self):
+        source = (ROOT / "Shared/SecretStore.swift").read_text()
+        reserve = source.split("static func reservePSKInstallationIntent", 1)[1].split("private static func verifyPSKInstallationIntentUnderLease", 1)[0]
+        self.assertIn("acquireCredentialMutationLease()", reserve)
+        self.assertIn("PeerPSKInstallationIntentPolicy.reserve(", reserve)
+        self.assertIn("SecItemAdd(", reserve)
+        self.assertIn("readDeviceOnlyEnrollmentPin(pskInstallationIntentAccount)", reserve)
+        persist = source.split("static func persistPSKInstallationEvidence", 1)[1].split("static func recoverPSKInstallationEvidence", 1)[0]
+        recovery = source.split("static func recoverPSKInstallationEvidence", 1)[1].split("private static func rotationActivePublicKey", 1)[0]
+        for method in (persist, recovery):
+            self.assertIn("verifyPSKInstallationIntentUnderLease(expected)", method)
+        policy = (ROOT / "Shared/PeerPSKInstallationIntentPolicy.swift").read_text()
+        for token in ("HKDF<SHA256>.deriveKey", "HMAC<SHA256>.authenticationCode",
+                      "try readStage() == stage", "try readPin() == pin", "Failure.alreadyReserved"):
+            self.assertIn(token, policy)
+        for path in (ROOT / "ios").rglob("*.swift"):
+            self.assertNotIn("reservePSKInstallationIntent(", path.read_text())

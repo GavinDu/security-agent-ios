@@ -104,3 +104,5 @@ The Mac must still implement actual fenced daemon installation/readback,
 authenticated issuer and independent expectation issuance, and both
 endpoints must implement durable commit and crash recovery. A signature
 and PSK proof are not proof of current daemon state.
+
+Before accepting an assertion, the independent authenticated owner must reserve the exact expected installation context in a separate device-only Keychain record. It binds the pinned signer and canonical stage through a distinct HKDF/HMAC domain. Both evidence persistence and read-only recovery require this exact intent under the same lease. An orphan intent also blocks startup and fresh staging. No network dispatch or activation authority is returned; an ambiguous reservation remains recovery-only.
