@@ -108,6 +108,33 @@ final class PeerPSKBindingPolicyTests: XCTestCase {
         XCTAssertEqual(writes, 1)
     }
 
+    func testFreshEnvelopeCannotReturnExistingOrAmbiguouslyInsertedStage() throws {
+        enum Interrupted: Error { case afterWrite }
+        let server = key(42), secret = Data(repeating: 8, count: 32)
+        var stored: Data?
+        var writes = 0
+        func stage(interrupt: Bool = false) throws -> PeerPSKBindingPolicy.StageReceipt {
+            try PeerPSKBindingPolicy.stageInitial(serverPublicKey: server, requirement: requirement,
+                secret: secret, mode: .freshEnvelope, verifyLocalState: {}, readStage: { stored },
+                insertIfAbsent: { bytes in
+                    writes += 1
+                    stored = bytes
+                    if interrupt { throw Interrupted.afterWrite }
+                })
+        }
+        XCTAssertThrowsError(try stage(interrupt: true))
+        let original = try XCTUnwrap(stored)
+        XCTAssertThrowsError(try stage()) {
+            XCTAssertEqual($0 as? PeerPSKBindingPolicy.StageError, .alreadyStaged)
+        }
+        XCTAssertEqual(writes, 1)
+        XCTAssertEqual(stored, original)
+        let recovered = try PeerPSKBindingPolicy.recoverInitial(serverPublicKey: server,
+            requirement: requirement, expectedSecret: secret, verifyLocalState: {}, readStage: { stored })
+        XCTAssertEqual(recovered.requirement, requirement)
+        XCTAssertEqual(writes, 1)
+    }
+
     func testPendingStageBlocksEverySelectionShape() throws {
         let server = key(42), client = key(7)
         let bound = try record(server: server, client: client, secret: Data(repeating: 8, count: 32))

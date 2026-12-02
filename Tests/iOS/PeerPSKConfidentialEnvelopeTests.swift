@@ -69,6 +69,36 @@ final class PeerPSKConfidentialEnvelopeTests: XCTestCase {
         }
     }
 
+    private final class StageStore: @unchecked Sendable {
+        // All test calls are sequential, with no concurrent readers.
+        private var bytes: Data?
+        func stage(server: String, requirement: PeerPSKRequirement, secret: Data) throws -> PeerPSKBindingPolicy.StageReceipt {
+            try PeerPSKBindingPolicy.stageInitial(serverPublicKey: server, requirement: requirement,
+                secret: secret, mode: .freshEnvelope, verifyLocalState: {}, readStage: { self.bytes },
+                insertIfAbsent: { self.bytes = $0 })
+        }
+    }
+
+    func testNewRecipientCannotRestageAnExistingTransaction() async throws {
+        let c = context()
+        let exporter = SymmetricKey(size: .bits256)
+        let issuer = try PeerPSKConfidentialEnvelope(role: .issuer, context: c, authenticatedExporter: exporter)
+        let wire = try await issuer.seal(Data(repeating: 8, count: 32))
+        let storage = StageStore()
+        let first = try PeerPSKConfidentialEnvelope(role: .recipient, context: c, authenticatedExporter: exporter)
+        let receipt = try await first.openAndStage(wire) { server, requirement, secret in
+            try storage.stage(server: server, requirement: requirement, secret: secret)
+        }
+        XCTAssertEqual(receipt.requirement, c.requirement)
+        let second = try PeerPSKConfidentialEnvelope(role: .recipient, context: c, authenticatedExporter: exporter)
+        do {
+            _ = try await second.openAndStage(wire) { server, requirement, secret in
+                try storage.stage(server: server, requirement: requirement, secret: secret)
+            }
+            XCTFail("existing stage returned as fresh")
+        } catch PeerPSKBindingPolicy.StageError.alreadyStaged {}
+    }
+
     func testRoleAndStorageFailureAreTerminal() async throws {
         let c = context()
         let exporter = SymmetricKey(size: .bits256)

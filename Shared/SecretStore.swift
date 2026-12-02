@@ -525,14 +525,29 @@ enum SharedKeychain {
     /// Initial enrollment only, never an automatic legacy migration or rekey.
     /// The caller must own the cross-store transaction; these local readbacks
     /// do not prove exclusion of another writer or a remote commit.
-    static func stageInitialPreSharedKey(serverPublicKey: String,
+    /// Only a trusted authenticated channel owner may supply its exporter.
+    /// This is local initial staging, never remote commit or activation.
+    static func stageAuthenticatedInitialPSKEnvelope(_ wire: Data,
+        context: PeerPSKConfidentialEnvelope.Context, authenticatedExporter: SymmetricKey)
+        async throws -> PeerPSKBindingPolicy.StageReceipt {
+        let envelope = try PeerPSKConfidentialEnvelope(role: .recipient, context: context,
+            authenticatedExporter: authenticatedExporter)
+        return try await envelope.openAndStage(wire) { server, requirement, secret in
+            try stageInitialPreSharedKey(serverPublicKey: server, requirement: requirement, secret: secret)
+        }
+    }
+
+    private static func stageInitialPreSharedKey(serverPublicKey: String,
                                         requirement: PeerPSKRequirement,
                                         secret: Data) throws -> PeerPSKBindingPolicy.StageReceipt {
         let lease = try acquireCredentialMutationLease()
         defer { withExtendedLifetime(lease) {} }
         return try PeerPSKBindingPolicy.stageInitial(serverPublicKey: serverPublicKey,
-            requirement: requirement, secret: secret,
-            verifyLocalState: { try verifyInitialPSKLocalState(serverPublicKey: serverPublicKey, requirement: requirement) },
+            requirement: requirement, secret: secret, mode: .freshEnvelope,
+            verifyLocalState: {
+                try Task.checkCancellation()
+                try verifyInitialPSKLocalState(serverPublicKey: serverPublicKey, requirement: requirement)
+            },
             readStage: { try read(pskStageAccount) },
             insertIfAbsent: { bytes in
                 var q = try query(pskStageAccount)
@@ -540,7 +555,8 @@ enum SharedKeychain {
                 q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
                 q[kSecAttrSynchronizable as String] = false
                 let status = SecItemAdd(q as CFDictionary, nil)
-                guard status == errSecSuccess || status == errSecDuplicateItem else {
+                if status == errSecDuplicateItem { throw PeerPSKBindingPolicy.StageError.alreadyStaged }
+                guard status == errSecSuccess else {
                     throw KeychainError.osStatus(status)
                 }
             })
@@ -552,7 +568,9 @@ enum SharedKeychain {
     static func recoverInitialPreSharedKey(serverPublicKey: String,
                                           requirement: PeerPSKRequirement,
                                           expectedSecret: Data) throws -> PeerPSKBindingPolicy.StageReceipt {
-        try PeerPSKBindingPolicy.recoverInitial(serverPublicKey: serverPublicKey,
+        let lease = try acquireCredentialMutationLease()
+        defer { withExtendedLifetime(lease) {} }
+        return try PeerPSKBindingPolicy.recoverInitial(serverPublicKey: serverPublicKey,
             requirement: requirement, expectedSecret: expectedSecret,
             verifyLocalState: { try verifyInitialPSKLocalState(serverPublicKey: serverPublicKey, requirement: requirement) },
             readStage: { try read(pskStageAccount) })
