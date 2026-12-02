@@ -99,6 +99,56 @@ final class PeerPSKConfidentialEnvelopeTests: XCTestCase {
         } catch PeerPSKBindingPolicy.StageError.alreadyStaged {}
     }
 
+    func testStageAcknowledgmentBindsExactCiphertextAndIsOneShot() async throws {
+        let c = context()
+        let exporter = SymmetricKey(size: .bits256)
+        let issuer = try PeerPSKConfidentialEnvelope(role: .issuer, context: c, authenticatedExporter: exporter)
+        let secret = Data(repeating: 8, count: 32)
+        let wire = try await issuer.seal(secret)
+        let receiver = try PeerPSKConfidentialEnvelope(role: .recipient, context: c, authenticatedExporter: exporter)
+        let storage = StageStore()
+        let ack = try await receiver.openAndStageConfirmed(wire) { server, requirement, secret in
+            try storage.stage(server: server, requirement: requirement, secret: secret)
+        }
+        XCTAssertEqual(ack.authenticationCode.count, 32)
+        XCTAssertNotEqual(ack.authenticationCode, secret)
+        let confirmed = try await issuer.verifyStagedAcknowledgment(ack.authenticationCode)
+        XCTAssertEqual(confirmed, ack.receipt)
+        do { _ = try await issuer.verifyStagedAcknowledgment(ack.authenticationCode); XCTFail("replayed ack") }
+        catch PeerPSKConfidentialEnvelope.Failure.spent {}
+        // Another issuer, even with identical secret/context/exporter,
+        // uses a new ciphertext and must reject the old acknowledgment.
+        let second = try PeerPSKConfidentialEnvelope(role: .issuer, context: c, authenticatedExporter: exporter)
+        let otherWire = try await second.seal(secret)
+        XCTAssertNotEqual(wire, otherWire)
+        do { _ = try await second.verifyStagedAcknowledgment(ack.authenticationCode); XCTFail("wrong transcript") }
+        catch PeerPSKConfidentialEnvelope.Failure.invalidAcknowledgment {}
+    }
+
+    func testInvalidAcknowledgmentConsumesIssuerAndStorageFailureReturnsNoProof() async throws {
+        let c = context()
+        let exporter = SymmetricKey(size: .bits256)
+        let secret = Data(repeating: 8, count: 32)
+        let issuer = try PeerPSKConfidentialEnvelope(role: .issuer, context: c, authenticatedExporter: exporter)
+        let wire = try await issuer.seal(secret)
+        let receiver = try PeerPSKConfidentialEnvelope(role: .recipient, context: c, authenticatedExporter: exporter)
+        do {
+            _ = try await receiver.openAndStageConfirmed(wire) { _, _, _ in throw CancellationError() }
+            XCTFail("failed storage produced proof")
+        } catch is CancellationError {}
+        let fresh = try PeerPSKConfidentialEnvelope(role: .recipient, context: c, authenticatedExporter: exporter)
+        let storage = StageStore()
+        let ack = try await fresh.openAndStageConfirmed(wire) { server, requirement, secret in
+            try storage.stage(server: server, requirement: requirement, secret: secret)
+        }
+        var damaged = ack.authenticationCode
+        damaged[damaged.startIndex] ^= 1
+        do { _ = try await issuer.verifyStagedAcknowledgment(damaged); XCTFail("tampered proof") }
+        catch PeerPSKConfidentialEnvelope.Failure.invalidAcknowledgment {}
+        do { _ = try await issuer.verifyStagedAcknowledgment(ack.authenticationCode); XCTFail("retry accepted") }
+        catch PeerPSKConfidentialEnvelope.Failure.spent {}
+    }
+
     func testRoleAndStorageFailureAreTerminal() async throws {
         let c = context()
         let exporter = SymmetricKey(size: .bits256)
