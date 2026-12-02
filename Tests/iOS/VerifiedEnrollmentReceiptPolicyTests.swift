@@ -37,7 +37,7 @@ final class VerifiedEnrollmentReceiptPolicyTests: XCTestCase {
     }
 
     func testAddressPlanBindsFreshClaimToExactProfileAndIdentity() throws {
-        for slot: UInt8 in [2, 3, 254] {
+        for slot in [UInt8(2), 3, 254] {
             let f = try fixture(slot: slot)
             var stored: Data?
             let claim = try Policy.claim(f.verified(), verifyLocalState: {}, readClaim: { stored },
@@ -48,20 +48,23 @@ final class VerifiedEnrollmentReceiptPolicyTests: XCTestCase {
             let plan = try EnrollmentAddressPlan.propose(claim: claim, expected: f.expected,
                 profile: profile, activePublicKey: f.expected.clientPublicKey,
                 independentlyExpectedDigest: digest, nativeMetadata: metadata)
-            XCTAssertEqual(try plan.ipv4Address(profile: profile, activePublicKey: f.expected.clientPublicKey),
+            XCTAssertEqual(try plan.ipv4Address(profile: profile, activePublicKey: f.expected.clientPublicKey, nativeMetadata: metadata),
                 "10.8.0.\(slot)")
-            XCTAssertThrowsError(try plan.ipv4Address(profile: profile, activePublicKey: f.expected.serverPublicKey))
+            XCTAssertThrowsError(try plan.ipv4Address(profile: profile, activePublicKey: f.expected.serverPublicKey, nativeMetadata: metadata))
+            XCTAssertThrowsError(try plan.ipv4Address(profile: profile, activePublicKey: f.expected.clientPublicKey, nativeMetadata: nil))
+            XCTAssertThrowsError(try plan.ipv4Address(profile: profile, activePublicKey: f.expected.clientPublicKey,
+                nativeMetadata: NativeProfileBindingPolicy.metadata(for: digest, version: 3)))
             let changed = ServerProfile(publicKey: profile.publicKey, endpoint: "other.example.org:51820")
-            XCTAssertThrowsError(try plan.ipv4Address(profile: changed, activePublicKey: f.expected.clientPublicKey))
+            XCTAssertThrowsError(try plan.ipv4Address(profile: changed, activePublicKey: f.expected.clientPublicKey, nativeMetadata: metadata))
             var onDemand = profile
             onDemand.onDemand = true
-            XCTAssertThrowsError(try plan.ipv4Address(profile: onDemand, activePublicKey: f.expected.clientPublicKey))
+            XCTAssertThrowsError(try plan.ipv4Address(profile: onDemand, activePublicKey: f.expected.clientPublicKey, nativeMetadata: metadata))
             var full = profile
             full.routeMode = .full
-            XCTAssertThrowsError(try plan.ipv4Address(profile: full, activePublicKey: f.expected.clientPublicKey))
+            XCTAssertThrowsError(try plan.ipv4Address(profile: full, activePublicKey: f.expected.clientPublicKey, nativeMetadata: metadata))
             var psk = profile
             psk.requiredPSK = .init(transactionID: UUID(), clientPublicKey: f.expected.clientPublicKey)
-            XCTAssertThrowsError(try plan.ipv4Address(profile: psk, activePublicKey: f.expected.clientPublicKey))
+            XCTAssertThrowsError(try plan.ipv4Address(profile: psk, activePublicKey: f.expected.clientPublicKey, nativeMetadata: metadata))
             let wrong = MacEnrollmentAddressReceipt.Expected(requestID: f.expected.requestID,
                 transactionID: f.expected.transactionID, serverPublicKey: f.expected.serverPublicKey,
                 clientPublicKey: f.expected.clientPublicKey, rosterEpoch: UUID(),

@@ -63,7 +63,9 @@ class TunnelUnderlayBoundaryTests(unittest.TestCase):
         self.assertNotIn("SharedProfileStore.save(", plan)
         settings = TUNNEL.split("private func networkSettings(", 1)[1].split("private func connect(", 1)[0]
         self.assertIn("enrollmentPlan: EnrollmentAddressPlan? = nil", settings)
-        self.assertIn("enrollmentPlan.ipv4Address(profile: profile, activePublicKey: activePublicKey)", settings)
+        self.assertIn("enrollmentPlan.ipv4Address(profile: profile, activePublicKey: activePublicKey,", settings)
+        self.assertIn("nativeMetadata: nativeMetadata", settings)
+        self.assertIn("guard activePublicKey == nil, nativeMetadata == nil", settings)
         self.assertIn('address = "10.8.0.2"', settings)
         self.assertIn('subnetMasks: ["255.255.255.255"]', settings)
         self.assertEqual(TUNNEL.count("networkSettings(profile: profile, remoteHost: pinnedHost)"), 1)

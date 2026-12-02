@@ -201,7 +201,8 @@ final class BoringTunTransport {
 
     private func networkSettings(
         profile: ServerProfile, remoteHost: String,
-        enrollmentPlan: EnrollmentAddressPlan? = nil, activePublicKey: String? = nil
+        enrollmentPlan: EnrollmentAddressPlan? = nil, activePublicKey: String? = nil,
+        nativeMetadata: [String: Any]? = nil
     ) throws -> NEPacketTunnelNetworkSettings {
         // This builder is split-only. No dormant full-mode defaults or DNS
         // overrides can be reached by a future caller bypassing start().
@@ -221,8 +222,10 @@ final class BoringTunTransport {
         let address: String
         if let enrollmentPlan {
             guard let activePublicKey else { throw EnrollmentAddressPlan.Failure.wrongIdentity }
-            address = try enrollmentPlan.ipv4Address(profile: profile, activePublicKey: activePublicKey)
+            address = try enrollmentPlan.ipv4Address(profile: profile, activePublicKey: activePublicKey,
+                nativeMetadata: nativeMetadata)
         } else {
+            guard activePublicKey == nil, nativeMetadata == nil else { throw EnrollmentAddressPlan.Failure.invalidProfile }
             address = "10.8.0.2"
         }
         let ipv4 = NEIPv4Settings(addresses: [address], subnetMasks: ["255.255.255.255"])

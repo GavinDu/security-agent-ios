@@ -49,11 +49,15 @@ struct EnrollmentAddressPlan {
 
     /// Revalidate the exact profile and current derived public key before
     /// constructing native settings. No arbitrary address string or CIDR.
-    func ipv4Address(profile: ServerProfile, activePublicKey: String) throws -> String {
+    func ipv4Address(profile: ServerProfile, activePublicKey: String,
+                     nativeMetadata: [String: Any]?) throws -> String {
         guard activePublicKey == reservation.publicKey else { throw Failure.wrongIdentity }
         guard profile.publicKey == serverPublicKey, profile.routeMode == .split,
               !profile.onDemand, profile.requiredPSK == nil else { throw Failure.invalidProfile }
-        guard try profile.publicProfileDigest() == priorProfileDigest else { throw Failure.changedProfile }
+        guard try profile.publicProfileDigest() == priorProfileDigest,
+              NativeProfileBindingPolicy.allowsStart(metadata: nativeMetadata,
+                profileDigest: priorProfileDigest, expectedVersion: NativeProfileBindingPolicy.requiredVersion)
+            else { throw Failure.changedProfile }
         return "10.8.0.\(reservation.slot)"
     }
 }
