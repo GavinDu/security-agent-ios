@@ -157,3 +157,23 @@ class IdentityRotationStageBoundaryTests(unittest.TestCase):
         self.assertIn("rotationRecordExists(rotationDispatchAccount)", gate)
         for path in (ROOT / "ios").rglob("*.swift"):
             self.assertNotIn("reserveRotationDispatch(", path.read_text())
+
+    def test_signed_rotation_outcome_is_insert_only_historical_and_startup_blocked(self):
+        source = (ROOT / "Shared/SecretStore.swift").read_text()
+        self.assertIn('rotationOutcomeAccount = "iphone.rotation.outcome.v1"', source)
+        persist = source.split("static func persistRotationOutcome", 1)[1].split("static func recoverRotationOutcome", 1)[0]
+        for token in ("acquireCredentialMutationLease()", "existingEnrollmentSigningPin(", "verifyRotationDispatchUnderLease(expected.intent)",
+                      "readDeviceOnlyEnrollmentPin(rotationOutcomeAccount)", "SecItemAdd(", "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly"):
+            self.assertIn(token, persist)
+        recovery = source.split("static func recoverRotationOutcome", 1)[1].split("private static func verifyRotationDispatchUnderLease", 1)[0]
+        self.assertIn("acquireCredentialMutationLease()", recovery)
+        self.assertIn("IdentityRotationOutcomePolicy.HistoricalEvidence", recovery)
+        self.assertNotIn("SecItemAdd(", recovery)
+        gate = source.split("static func requireCredentialStartupClear", 1)[1].split("private static func pskStageExists", 1)[0]
+        self.assertIn("rotationRecordExists(rotationOutcomeAccount)", gate)
+        policy = (ROOT / "Shared/IdentityRotationOutcomePolicy.swift").read_text()
+        self.assertIn("key.isValidSignature", policy)
+        self.assertIn("assertion.expected == expected", policy)
+        self.assertIn("oldPeerRetained", policy)
+        for path in (ROOT / "ios").rglob("*.swift"):
+            self.assertNotIn("persistRotationOutcome(", path.read_text())
