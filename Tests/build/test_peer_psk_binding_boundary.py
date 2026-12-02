@@ -65,3 +65,20 @@ class PeerPSKBindingBoundaryTests(unittest.TestCase):
         self.assertIn("peer_psk_confidential_envelope_smoke.swift",
                       (ROOT / ".github/workflows/validate.yml").read_text())
         self.assertTrue((ROOT / "Tests/iOS/PeerPSKConfidentialEnvelopeTests.swift").exists())
+
+    def test_authenticated_envelope_uses_private_fresh_keychain_stage(self):
+        source = (ROOT / "Shared/SecretStore.swift").read_text()
+        entry = source.split("static func stageAuthenticatedInitialPSKEnvelope(", 1)[1].split("private static func stageInitialPreSharedKey(", 1)[0]
+        self.assertIn("role: .recipient", entry)
+        self.assertIn("envelope.openAndStage(wire)", entry)
+        self.assertIn("stageInitialPreSharedKey(", entry)
+        stage = source.split("private static func stageInitialPreSharedKey(", 1)[1].split("static func recoverInitialPreSharedKey(", 1)[0]
+        for token in ("acquireCredentialMutationLease()", "mode: .freshEnvelope", "Task.checkCancellation()", "status == errSecDuplicateItem", "StageError.alreadyStaged"):
+            self.assertIn(token, stage)
+        self.assertNotIn("errSecSuccess || status == errSecDuplicateItem", stage)
+        recovery = source.split("static func recoverInitialPreSharedKey(", 1)[1].split("private static func verifyInitialPSKLocalState(", 1)[0]
+        self.assertIn("acquireCredentialMutationLease()", recovery)
+        self.assertIn("withExtendedLifetime(lease)", recovery)
+        for directory in ("ios", "macos"):
+            for path in (ROOT / directory).rglob("*.swift"):
+                self.assertNotIn("stageAuthenticatedInitialPSKEnvelope(", path.read_text())
