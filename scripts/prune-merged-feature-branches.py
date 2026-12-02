@@ -23,6 +23,7 @@ CANDIDATES = (
     ("feature/enrollment-scoped-recovery", 280),
     ("feature/psk-fresh-envelope-stage", 283),
     ("feature/psk-stage-acknowledgment", 285),
+    ("test/boringtun-credential-isolation", 287),
     ("fix/historical-merge-tree-prune", 282),
     ("feature/enrollment-authorized-request", 277),
     ("feature/rotation-dispatch-reservation", 276),
