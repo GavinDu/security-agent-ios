@@ -17,6 +17,7 @@ import urllib.request
 REPOSITORY = "GavinDu/security-agent-ios"
 # Add further branches only in a reviewed PR with exact merge/tree evidence.
 CANDIDATES = (
+    ("test/boringtun-credential-isolation", 287),
     ("feature/enrollment-attempt-abandonment", 275),
     ("feature/enrollment-durable-owner-intent", 278),
     ("feature/enrollment-claim-transaction", 279),
@@ -25,7 +26,7 @@ CANDIDATES = (
     ("feature/enrollment-bounded-connection", 284),
     ("feature/rotation-signed-outcome", 286),
     ("feature/psk-stage-acknowledgment", 285),
-    ("test/boringtun-credential-isolation", 287),
+    ("feature/psk-installation-evidence", 291),
     ("fix/historical-merge-tree-prune", 282),
     ("feature/enrollment-authorized-request", 277),
     ("feature/rotation-dispatch-reservation", 276),
