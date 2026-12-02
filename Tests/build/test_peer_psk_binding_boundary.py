@@ -94,3 +94,21 @@ class PeerPSKBindingBoundaryTests(unittest.TestCase):
         self.assertIn("confirmationMessage(pending.wire)", verify)
         self.assertIn("security-agent/psk-stage-ack/client-to-server/v1", source)
         self.assertNotIn("UserDefaults", source)
+
+    def test_signed_psk_installation_evidence_is_historical_and_fenced(self):
+        source = (ROOT / "Shared/SecretStore.swift").read_text()
+        persist = source.split("static func persistPSKInstallationEvidence", 1)[1].split("static func recoverPSKInstallationEvidence", 1)[0]
+        for token in ("acquireCredentialMutationLease()", "verifyInitialPSKLocalState(", "existingEnrollmentSigningPin(",
+                      "readDeviceOnlyEnrollmentPin(pskStageAccount)", "SecItemAdd(", "kSecAttrSynchronizable as String] = false"):
+            self.assertIn(token, persist)
+        recovery = source.split("static func recoverPSKInstallationEvidence", 1)[1].split("private static func rotationActivePublicKey", 1)[0]
+        self.assertIn("HistoricalEvidence", recovery)
+        self.assertNotIn("SecItemAdd(", recovery)
+        presence = source.split("private static func pskStageExists()", 1)[1].split("static func boundPreSharedKey(", 1)[0]
+        self.assertIn("rotationRecordExists(pskInstallationEvidenceAccount)", presence)
+        policy = (ROOT / "Shared/PeerPSKInstallationEvidencePolicy.swift").read_text()
+        for token in ("key.isValidSignature", "HMAC<SHA256>.isValidAuthenticationCode", "assertion.expected == expected",
+                      "try readStage() == stage", "try readPin() == pin"):
+            self.assertIn(token, policy)
+        for path in (ROOT / "ios").rglob("*.swift"):
+            self.assertNotIn("persistPSKInstallationEvidence(", path.read_text())
