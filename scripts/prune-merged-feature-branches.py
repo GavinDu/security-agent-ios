@@ -22,6 +22,7 @@ CANDIDATES = (
     ("feature/enrollment-claim-transaction", 279),
     ("feature/enrollment-scoped-recovery", 280),
     ("feature/psk-fresh-envelope-stage", 283),
+    ("feature/enrollment-bounded-connection", 284),
     ("feature/rotation-signed-outcome", 286),
     ("feature/rotation-candidate-custody", 288),
     ("feature/psk-stage-acknowledgment", 285),
