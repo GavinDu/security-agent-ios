@@ -199,28 +199,32 @@ final class EnrollmentOwnerIntentPolicyTests: XCTestCase {
                     return .inserted
                 })
         }
-        func recover(gen: UUID = generation, native: [String: Any]? = metadata) throws -> A.HistoricalReservation {
+        func recover(gen: UUID, native: [String: Any]?) throws -> A.HistoricalReservation {
             try A.recover(expected: expected, generation: gen, baselineDigest: digest,
                 readProfile: { profile }, readNative: { native }, readPin: { pin }, readIntent: { intent },
                 readClaim: { claimBytes }, readReservation: { reservation })
         }
-        XCTAssertThrowsError(try recover())
+        XCTAssertThrowsError(try recover(gen: generation, native: metadata))
         try reserve()
-        let historical = try recover()
+        let historical = try recover(gen: generation, native: metadata)
         XCTAssertEqual(historical.binding.slot, expected.slot)
         XCTAssertNotEqual(historical.candidateDigest, digest)
         XCTAssertThrowsError(try reserve()) { XCTAssertEqual($0 as? A.Failure, .alreadyReserved) }
         XCTAssertEqual(writes, 1)
-        XCTAssertThrowsError(try recover(gen: UUID()))
-        XCTAssertThrowsError(try recover(native: nil))
+        XCTAssertThrowsError(try recover(gen: UUID(), native: metadata))
+        XCTAssertThrowsError(try recover(gen: generation, native: nil))
+        let exactReservation = reservation
+        reservation = Data([0])
+        XCTAssertThrowsError(try recover(gen: generation, native: metadata))
+        reservation = exactReservation
         let exactClaim = claimBytes
         claimBytes = nil
-        XCTAssertThrowsError(try recover())
+        XCTAssertThrowsError(try recover(gen: generation, native: metadata))
         claimBytes = exactClaim
         reservation = nil // independent simulated interrupted attempt
         XCTAssertThrowsError(try reserve(interrupted: true))
         XCTAssertThrowsError(try reserve())
-        XCTAssertEqual(try recover().binding, historical.binding)
+        XCTAssertEqual(try recover(gen: generation, native: metadata).binding, historical.binding)
         XCTAssertEqual(writes, 2)
     }
 }
