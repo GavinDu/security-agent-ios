@@ -18,6 +18,7 @@ REPOSITORY = "GavinDu/security-agent-ios"
 # Add further branches only in a reviewed PR with exact merge/tree evidence.
 CANDIDATES = (
     ("feature/mac-psk-issuer-stage", 289),
+    ("feature/enrollment-activation-intent", 293),
     ("feature/address-bound-profile-v4", 292),
     ("feature/rotation-candidate-custody", 288),
     ("feature/enrollment-attempt-abandonment", 275),
