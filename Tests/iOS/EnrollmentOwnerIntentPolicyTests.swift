@@ -167,4 +167,60 @@ final class EnrollmentOwnerIntentPolicyTests: XCTestCase {
         XCTAssertThrowsError(try VerifiedEnrollmentReceiptPolicy.claim(verified, verifyLocalState: {},
             readClaim: { claim }, insertIfAbsent: { _ in XCTFail("reclaim"); return .inserted }))
     }
+
+    func testActivationIntentExactReservationAndReadOnlyRecovery() throws {
+        typealias A = EnrollmentActivationIntentPolicy
+        let (expected, _, generation, _) = fixture()
+        let signer = Curve25519.Signing.PrivateKey(), pin = signer.publicKey.rawRepresentation
+        var intent: Data?, claimBytes: Data?, reservation: Data?
+        _ = try Policy.persist(expected: expected, daemonGeneration: generation,
+            readPin: { pin }, readIntent: { intent }, insertIfAbsent: { intent = $0 })
+        let object: [String: Any] = ["version": 1, "kind": "enrollment-committed",
+            "requestID": expected.requestID.uuidString, "transactionID": expected.transactionID.uuidString,
+            "serverPublicKey": expected.serverPublicKey, "clientPublicKey": expected.clientPublicKey,
+            "rosterEpoch": expected.rosterEpoch.uuidString, "revision": expected.revision, "slot": Int(expected.slot)]
+        let bytes = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        let signature = try signer.signature(for: VerifiedEnrollmentReceiptPolicy.signingMessage(receiptBytes: bytes))
+        let verified = try VerifiedEnrollmentReceiptPolicy.verify(receiptBytes: bytes, signature: signature,
+            trust: .init(signingPublicKey: pin, expected: expected))
+        let claim = try VerifiedEnrollmentReceiptPolicy.claim(verified, verifyLocalState: {}, readClaim: { claimBytes },
+            insertIfAbsent: { claimBytes = $0; return .inserted })
+        let profile = ServerProfile(publicKey: expected.serverPublicKey, endpoint: "home.example.org:51820")
+        let digest = try profile.publicProfileDigest()
+        let metadata = NativeProfileBindingPolicy.metadata(for: digest)
+        var writes = 0
+        enum Interrupted: Error { case write }
+        func reserve(interrupted: Bool = false) throws {
+            try A.reserve(claim: claim, expected: expected, generation: generation, baselineDigest: digest,
+                readProfile: { profile }, readNative: { metadata }, readPin: { pin }, readIntent: { intent },
+                readClaim: { claimBytes }, readReservation: { reservation }, insertIfAbsent: {
+                    reservation = $0; writes += 1
+                    if interrupted { throw Interrupted.write }
+                    return .inserted
+                })
+        }
+        func recover(gen: UUID = generation, native: [String: Any]? = metadata) throws -> A.HistoricalReservation {
+            try A.recover(expected: expected, generation: gen, baselineDigest: digest,
+                readProfile: { profile }, readNative: { native }, readPin: { pin }, readIntent: { intent },
+                readClaim: { claimBytes }, readReservation: { reservation })
+        }
+        XCTAssertThrowsError(try recover())
+        try reserve()
+        let historical = try recover()
+        XCTAssertEqual(historical.binding.slot, expected.slot)
+        XCTAssertNotEqual(historical.candidateDigest, digest)
+        XCTAssertThrowsError(try reserve()) { XCTAssertEqual($0 as? A.Failure, .alreadyReserved) }
+        XCTAssertEqual(writes, 1)
+        XCTAssertThrowsError(try recover(gen: UUID()))
+        XCTAssertThrowsError(try recover(native: nil))
+        let exactClaim = claimBytes
+        claimBytes = nil
+        XCTAssertThrowsError(try recover())
+        claimBytes = exactClaim
+        reservation = nil // independent simulated interrupted attempt
+        XCTAssertThrowsError(try reserve(interrupted: true))
+        XCTAssertThrowsError(try reserve())
+        XCTAssertEqual(try recover().binding, historical.binding)
+        XCTAssertEqual(writes, 2)
+    }
 }
