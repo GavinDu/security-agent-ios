@@ -10,6 +10,40 @@ final class IdentityRotationStagePolicyTests: XCTestCase {
             .publicKey.rawRepresentation.base64EncodedString()
     }
 
+    func testScopedCandidateCustodyRequiresExactStableOwnerAndStage() throws {
+        let active = try derive(Data(repeating: 3, count: 32))
+        let binding = IdentityRotationStagePolicy.Binding(transactionID: UUID(),
+            serverPublicKey: key(42), activePublicKey: active)
+        let candidate = Data(repeating: 7, count: 32)
+        var stored: Data?
+        let receipt = try IdentityRotationStagePolicy.stage(binding: binding, readActivePublicKey: { active },
+            readStage: { stored }, generateCandidate: { candidate }, derivePublicKey: derive,
+            insertIfAbsent: { stored = $0; return .inserted })
+        let original = stored
+        var uses = 0
+        func run(owner: () throws -> Void, use: (Data) throws -> Void) throws {
+            try IdentityRotationStagePolicy.withCandidateSecret(binding: binding,
+                expectedCandidatePublicKey: receipt.candidatePublicKey, readActivePublicKey: { active },
+                readStage: { stored }, derivePublicKey: derive, verifyOwner: owner, use: use)
+        }
+        try run(owner: {}, use: { secret in uses += 1; XCTAssertEqual(secret, candidate) })
+        XCTAssertEqual(stored, original)
+        enum LostOwner: Error { case lost }
+        XCTAssertThrowsError(try run(owner: { throw LostOwner.lost },
+            use: { _ in XCTFail("missing owner accessed candidate") }))
+        var checks = 0
+        XCTAssertThrowsError(try run(owner: {
+            checks += 1
+            if checks == 3 { throw LostOwner.lost }
+        }, use: { _ in uses += 1 }))
+        XCTAssertEqual(uses, 2)
+        XCTAssertThrowsError(try run(owner: {}, use: { _ in stored = nil }))
+        stored = original
+        XCTAssertThrowsError(try IdentityRotationStagePolicy.withCandidateSecret(binding: binding,
+            expectedCandidatePublicKey: key(99), readActivePublicKey: { active }, readStage: { stored },
+            derivePublicKey: derive, verifyOwner: {}, use: { _ in XCTFail("wrong candidate used") }))
+    }
+
     func testInsertOnlyRetryAndDifferentTransactionConflict() throws {
         let active = try derive(Data(repeating: 3, count: 32))
         let binding = IdentityRotationStagePolicy.Binding(transactionID: UUID(),
