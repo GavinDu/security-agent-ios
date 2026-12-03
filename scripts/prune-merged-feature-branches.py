@@ -18,6 +18,7 @@ REPOSITORY = "GavinDu/security-agent-ios"
 # Add further branches only in a reviewed PR with exact merge/tree evidence.
 CANDIDATES = (
     ("test/boringtun-credential-isolation", 287),
+    ("feature/address-bound-profile-v4", 292),
     ("feature/rotation-candidate-custody", 288),
     ("feature/enrollment-attempt-abandonment", 275),
     ("feature/enrollment-durable-owner-intent", 278),
