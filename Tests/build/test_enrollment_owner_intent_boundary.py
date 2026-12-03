@@ -181,3 +181,14 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         for path in (ROOT / "ios").rglob("*.swift"):
             if path.name != "EnrollmentNativeCallbackOwner.swift":
                 self.assertNotIn("EnrollmentNativeCallbackOwner(", path.read_text())
+
+    def test_native_callback_owner_checks_monotonic_deadline_not_just_timer(self):
+        owner = (ROOT / "ios/AgentApp/VPN/EnrollmentNativeCallbackOwner.swift").read_text()
+        self.assertIn("deadline = now().advanced(by: .seconds(30))", owner)
+        self.assertIn("now() < deadline", owner)
+        before_save = owner.split("try session.verifyBeforeSubmit(", 1)[1].split("self.io.save(", 1)[0]
+        self.assertIn("try self.requireWithinDeadline()", before_save)
+        before_reload = owner.split("}, reloadNative:", 1)[1].split("self.io.loadAll", 1)[0]
+        self.assertIn("try self.requireWithinDeadline()", before_reload)
+        finish = owner.split("}, commitPublicProfile:", 1)[1].split("try session.finish(native)", 1)[0]
+        self.assertIn("try self.requireWithinDeadline()", finish)

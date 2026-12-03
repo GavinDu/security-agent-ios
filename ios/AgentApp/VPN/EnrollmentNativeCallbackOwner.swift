@@ -8,14 +8,27 @@ import NetworkExtension
 final class EnrollmentNativeCallbackOwner {
     private let io: NativeVPNOperations
     private let sequencer: ProfileSaveSequencer
+    private let now: () -> ContinuousClock.Instant
+    private var deadline: ContinuousClock.Instant?
     private var session: EnrollmentNativeWriteSession?
     private var used = false
     private var candidateDigest: String?
     private var candidateManager: NETunnelProviderManager?
 
-    init(io: NativeVPNOperations = NativeVPNOperations(), sequencer: ProfileSaveSequencer = ProfileSaveSequencer()) {
+    init(io: NativeVPNOperations = NativeVPNOperations(), sequencer: ProfileSaveSequencer = ProfileSaveSequencer(),
+         now: @escaping () -> ContinuousClock.Instant = { ContinuousClock().now }) {
         self.io = io
         self.sequencer = sequencer
+        self.now = now
+    }
+
+    /// The main-queue timer is only notification: synchronous Keychain work
+    /// or a queued callback can delay it. Never initiate a new native step
+    /// after the absolute monotonic deadline even if that timer has not run.
+    private func requireWithinDeadline() throws {
+        guard let deadline, now() < deadline else {
+            throw ProfileSaveSequencer.TransactionError.timedOut
+        }
     }
 
     /// Only the future authenticated owner invokes this entry. No direct
@@ -25,7 +38,12 @@ final class EnrollmentNativeCallbackOwner {
         verifyOwner: @escaping () throws -> Void, completed: @escaping (Result<Void, Error>) -> Void) {
         run(makeSession: {
             try SharedKeychain.makeEnrollmentNativeWriteSession(claim: claim, expected: expected,
-                generation: generation, baselineDigest: baselineDigest, dispatchID: dispatchID, verifyOwner: verifyOwner)
+                generation: generation, baselineDigest: baselineDigest, dispatchID: dispatchID, verifyOwner: { [weak self] in
+                    guard let self else { throw AgentConfigurationError.preferenceRecoveryRequired }
+                    try self.requireWithinDeadline()
+                    try verifyOwner()
+                    try self.requireWithinDeadline()
+                })
         }, completed: completed)
     }
 
@@ -41,8 +59,14 @@ final class EnrollmentNativeCallbackOwner {
             completed(.failure(ProfileSaveSequencer.TransactionError.busy)); return
         }
         used = true
-        do { session = try makeSession() }
-        catch { completed(.failure(error)); return }
+        deadline = now().advanced(by: .seconds(30))
+        do {
+            session = try makeSession()
+            try requireWithinDeadline()
+        } catch {
+            session = nil
+            completed(.failure(error)); return
+        }
 
         // Session acquisition precedes fresh inventory. All native callbacks
         // marshal to main and the existing sequencer owns timeout/epoch gates.
@@ -56,6 +80,7 @@ final class EnrollmentNativeCallbackOwner {
                         reply(ProfileSaveSequencer.TransactionError.timedOut); return
                     }
                     do {
+                        try self.requireWithinDeadline()
                         if let error { throw error }
                         let manager = try self.select(managers)
                         guard let session = self.session else { throw AgentConfigurationError.preferenceRecoveryRequired }
@@ -65,6 +90,7 @@ final class EnrollmentNativeCallbackOwner {
                             throw AgentConfigurationError.nativeProfileMismatch
                         }
                         try session.verifyBeforeSubmit(self.snapshot(manager))
+                        try self.requireWithinDeadline()
                         guard self.io.status(manager) == .disconnected else {
                             throw AgentConfigurationError.nativeProfileMismatch
                         }
@@ -74,6 +100,7 @@ final class EnrollmentNativeCallbackOwner {
                             for: digest, version: NativeProfileBindingPolicy.addressBoundVersion)
                         manager.protocolConfiguration = configuration
                         self.candidateDigest = digest
+                        try self.requireWithinDeadline()
                         self.io.save(manager) { error in
                             // Keep the callback owner alive through late OS
                             // completion, including after client releases it.
@@ -85,6 +112,8 @@ final class EnrollmentNativeCallbackOwner {
         }, reloadNative: { reply in
             // Fresh inventory rather than optimistic fields of the saved
             // manager. An exact candidate readback is not activation.
+            do { try self.requireWithinDeadline() }
+            catch { reply(error); return }
             var inventoryHandled = false
             self.io.loadAll { managers, error in
                 DispatchQueue.main.async {
@@ -94,6 +123,7 @@ final class EnrollmentNativeCallbackOwner {
                         reply(ProfileSaveSequencer.TransactionError.timedOut); return
                     }
                     do {
+                        try self.requireWithinDeadline()
                         if let error { throw error }
                         let manager = try self.select(managers)
                         let native = self.snapshot(manager)
@@ -116,6 +146,7 @@ final class EnrollmentNativeCallbackOwner {
                 throw AgentConfigurationError.preferenceRecoveryRequired
             }
             let native = self.snapshot(manager)
+            try self.requireWithinDeadline()
             try session.finish(native)
         }, nativeSettledAfterTimeout: {
             self.session = nil

@@ -260,4 +260,60 @@ final class EnrollmentNativeCallbackOwnerTests: XCTestCase {
         XCTAssertEqual(loads, 2)
         XCTAssertEqual(completions, 1)
     }
+
+    func testMonotonicExpiryDuringPreparationPreventsSubmissionEvenBeforeTimerRuns() {
+        var io = NativeVPNOperations()
+        let baseline = manager()
+        io.readStatus = { _ in .disconnected }
+        io.loadAll = { $0([baseline], nil) }
+        io.save = { _, _ in XCTFail("expired operation must not submit") }
+        let sequencer = ProfileSaveSequencer(scheduleDeadline: { _, _ in return {} })
+        var clock = ContinuousClock().now
+        let owner = EnrollmentNativeCallbackOwner(io: io, sequencer: sequencer, now: { clock })
+        let done = expectation(description: "monotonic expiry")
+        owner.run(makeSession: {
+            .init(prepare: { _ in "candidate" },
+                  verifyBeforeSubmit: { _ in clock = clock.advanced(by: .seconds(31)) },
+                  finish: { _ in XCTFail("expired operation must not finish") })
+        }, completed: { result in
+            if case .failure(let error) = result,
+               let transaction = error as? ProfileSaveSequencer.TransactionError,
+               case .timedOut = transaction {} else { XCTFail("expected deadline failure") }
+            done.fulfill()
+        })
+        wait(for: [done], timeout: 3)
+        let configuration = baseline.protocolConfiguration as? NETunnelProviderProtocol
+        XCTAssertEqual(configuration?.providerConfiguration?["profileVersion"] as? Int, 2)
+    }
+
+    func testMonotonicExpiryBeforeReadbackBlocksNewInventoryEvenBeforeTimerRuns() {
+        var io = NativeVPNOperations()
+        let baseline = manager()
+        var clock = ContinuousClock().now
+        var loads = 0
+        io.readStatus = { _ in .disconnected }
+        io.loadAll = { reply in
+            loads += 1
+            XCTAssertEqual(loads, 1)
+            reply([baseline], nil)
+        }
+        io.save = { _, reply in
+            clock = clock.advanced(by: .seconds(31))
+            reply(nil)
+        }
+        let sequencer = ProfileSaveSequencer(scheduleDeadline: { _, _ in return {} })
+        let owner = EnrollmentNativeCallbackOwner(io: io, sequencer: sequencer, now: { clock })
+        let done = expectation(description: "expired after native save")
+        owner.run(makeSession: {
+            .init(prepare: { _ in "candidate" }, verifyBeforeSubmit: { _ in },
+                  finish: { _ in XCTFail("expired readback must not finish") })
+        }, completed: { result in
+            if case .failure(let error) = result,
+               let transaction = error as? ProfileSaveSequencer.TransactionError,
+               case .timedOut = transaction {} else { XCTFail("expected deadline failure") }
+            done.fulfill()
+        })
+        wait(for: [done], timeout: 3)
+        XCTAssertEqual(loads, 1)
+    }
 }
