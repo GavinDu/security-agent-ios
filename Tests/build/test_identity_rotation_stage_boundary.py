@@ -177,3 +177,21 @@ class IdentityRotationStageBoundaryTests(unittest.TestCase):
         self.assertIn("oldPeerRetained", policy)
         for path in (ROOT / "ios").rglob("*.swift"):
             self.assertNotIn("persistRotationOutcome(", path.read_text())
+
+    def test_candidate_probe_is_extension_only_and_invalidated_before_lease_release(self):
+        source = (ROOT / "Shared/SecretStore.swift").read_text()
+        scoped = source.split("#if SECURITY_AGENT_PACKET_TUNNEL", 1)[1].split("#endif", 1)[0]
+        for token in ("acquireCredentialMutationLease()", "IdentityRotationOutcomePolicy.recover(",
+                      "verifyRotationDispatchUnderLease(intent)", "withCandidateSecret(", "defer { probe.invalidate() }",
+                      "defer { withExtendedLifetime(lease) {} }"):
+            self.assertIn(token, scoped)
+        self.assertNotIn("SecItemAdd(", scoped)
+        self.assertNotIn("async", scoped)
+        self.assertNotIn("await ", scoped)
+        self.assertIn("SECURITY_AGENT_PACKET_TUNNEL", (ROOT / "Project.swift").read_text())
+        probe = (ROOT / "ios/PacketTunnel/BoringTunRotationProbe.swift").read_text()
+        for token in ("BoringTunCodec(privateKey:", "codec = nil", "codec.hasAuthenticatedHandshake",
+                      "response.count == 92", "phase = .terminal"):
+            self.assertIn(token, probe)
+        for token in ("setTunnelNetworkSettings", "NWConnection", "encapsulate(", "SharedProfileStore.save"):
+            self.assertNotIn(token, probe)

@@ -21,7 +21,8 @@ let bridgeSettings = signing.merging([
     "OTHER_LDFLAGS": "$(inherited) -lboringtun",
     "HEADER_SEARCH_PATHS": "$(inherited) $(SRCROOT)/Vendor/boringtun/boringtun/src",
     "SWIFT_OBJC_BRIDGING_HEADER": "$(SRCROOT)/ios/PacketTunnel/BoringTunBridge.h",
-    "ENABLE_USER_SCRIPT_SANDBOXING": "NO"
+    "ENABLE_USER_SCRIPT_SANDBOXING": "NO",
+    "SWIFT_ACTIVE_COMPILATION_CONDITIONS": "$(inherited) SECURITY_AGENT_PACKET_TUNNEL"
 ]) { _, new in new }
 
 let project = Project(
