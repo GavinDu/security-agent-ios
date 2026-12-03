@@ -141,3 +141,22 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         self.assertIn("rotationRecordExists(enrollmentBaselineAccount)", gate)
         for path in (ROOT / "ios").rglob("*.swift"):
             self.assertNotIn("reserveEnrollmentActivationBaseline(", path.read_text())
+
+    def test_native_dispatch_reservation_is_one_shot_and_not_os_submission(self):
+        source = (ROOT / "Shared/SecretStore.swift").read_text()
+        reserve = source.split("static func reserveEnrollmentNativeDispatch", 1)[1].split("static func verifyHistoricalEnrollmentNativeDispatch", 1)[0]
+        for token in ("acquireCredentialMutationLease()", "Task.checkCancellation()", "SecItemAdd(",
+                      "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly", "kSecAttrSynchronizable as String] = false",
+                      "recoverActivationBaselineUnderLease(expected:", "readDeviceOnlyEnrollmentPin(enrollmentNativeJournalAccount)"):
+            self.assertIn(token, reserve)
+        recovery = source.split("static func verifyHistoricalEnrollmentNativeDispatch", 1)[1].split("static func reserveEnrollmentActivationBaseline", 1)[0]
+        for token in ("SecItemAdd(", "SecItemDelete(", "SecItemUpdate(", "SharedProfileStore.save("):
+            self.assertNotIn(token, recovery)
+        gate = source.split("static func requireCredentialStartupClear", 1)[1].split("private static func pskStageExists", 1)[0]
+        self.assertIn("rotationRecordExists(enrollmentNativeDispatchAccount)", gate)
+        for path in (ROOT / "ios").rglob("*.swift"):
+            self.assertNotIn("reserveEnrollmentNativeDispatch(", path.read_text())
+        policy = (ROOT / "Shared/EnrollmentNativeDispatchPolicy.swift").read_text()
+        for token in ("claim.matches(expected)", "verifyRecord(journal, evidence: evidence)", "journalDigest: Data(SHA256.hash(data: exactJournal))",
+                      "== .baselineBoth", "guard result == .inserted", "try readDispatch() == stored"):
+            self.assertIn(token, policy)
