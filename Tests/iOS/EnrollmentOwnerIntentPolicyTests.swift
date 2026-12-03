@@ -245,8 +245,46 @@ final class EnrollmentOwnerIntentPolicyTests: XCTestCase {
                 isEnabled: true, isOnDemandEnabled: false, onDemandRuleCount: 0, onDemandUsesConnectRule: false)
         }
         var observed: NativePreferenceCommitSnapshot? = native(2, digest)
+        typealias B = EnrollmentActivationBaselinePolicy
+        var custody: Data?
+        func capture(interrupted: Bool = false) throws {
+            try B.reserve(verifyOwner: {}, readProfile: { shared }, readNative: { observed },
+                readEvidence: { original in
+                    try A.recoverHistorical(expected: expected, generation: generation,
+                        baselineDigest: digest, originalProfile: original, readPin: { pin },
+                        readIntent: { intent }, readClaim: { claimBytes }, readReservation: { reservation })
+                }, readRecord: { custody }, insertIfAbsent: {
+                    custody = $0
+                    if interrupted { throw Interrupted.write }
+                    return .inserted
+                })
+        }
+        func capturedEvidence() throws -> A.HistoricalReservation {
+            try B.recover(readRecord: { custody }, readEvidence: { original in
+                try A.recoverHistorical(expected: expected, generation: generation,
+                    baselineDigest: digest, originalProfile: original, readPin: { pin },
+                    readIntent: { intent }, readClaim: { claimBytes }, readReservation: { reservation })
+            })
+        }
+        XCTAssertThrowsError(try capturedEvidence())
+        observed = native(4, historical.candidateDigest)
+        XCTAssertThrowsError(try capture())
+        XCTAssertNil(custody)
+        observed = native(2, digest)
+        XCTAssertThrowsError(try capture(interrupted: true))
+        XCTAssertThrowsError(try capture()) { XCTAssertEqual($0 as? B.Failure, .alreadyReserved) }
+        XCTAssertEqual(try capturedEvidence(), try evidence())
+        let captured = custody
+        custody = Data([0])
+        XCTAssertThrowsError(try capturedEvidence())
+        custody = captured
+        shared = nil
+        XCTAssertEqual(try capturedEvidence(), try evidence())
+        shared = candidate
+        XCTAssertEqual(try capturedEvidence(), try evidence())
+        shared = profile
         func startJournal(interrupted: Bool = false) throws {
-            try J.reserve(verifyOwner: {}, readEvidence: evidence, readProfile: { shared },
+            try J.reserve(verifyOwner: {}, readEvidence: capturedEvidence, readProfile: { shared },
                 readNative: { observed }, readJournal: { journal }, insertIfAbsent: {
                     journal = $0
                     if interrupted { throw Interrupted.write }
@@ -254,7 +292,7 @@ final class EnrollmentOwnerIntentPolicyTests: XCTestCase {
                 })
         }
         func inspect() throws -> J.Observation {
-            try J.recover(verifyOwner: {}, readEvidence: evidence, readProfile: { shared },
+            try J.recover(verifyOwner: {}, readEvidence: capturedEvidence, readProfile: { shared },
                 readNative: { observed }, readJournal: { journal })
         }
         XCTAssertThrowsError(try inspect())
@@ -272,7 +310,7 @@ final class EnrollmentOwnerIntentPolicyTests: XCTestCase {
         shared = candidate
         XCTAssertEqual(try inspect(), .candidateBoth)
         var loads = 0
-        let drift = try J.recover(verifyOwner: {}, readEvidence: evidence, readProfile: { shared },
+        let drift = try J.recover(verifyOwner: {}, readEvidence: capturedEvidence, readProfile: { shared },
             readNative: { loads += 1; return loads == 1 ? observed : native(2, digest) },
             readJournal: { journal })
         XCTAssertEqual(drift, .inconsistent)

@@ -124,3 +124,20 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         for token in ("activationIntentDigest: reservation.recordDigest", ".nativeCandidateOnly", ".candidateBoth", ".inconsistent",
                       "try readJournal() == stored", "try readEvidence() == evidence"):
             self.assertIn(token, policy)
+
+    def test_activation_baseline_custody_is_device_only_and_required_by_journal(self):
+        source = (ROOT / "Shared/SecretStore.swift").read_text()
+        capture = source.split("static func reserveEnrollmentActivationBaseline", 1)[1].split("private static func recoverActivationBaselineUnderLease", 1)[0]
+        for token in ("acquireCredentialMutationLease()", "SecItemAdd(", "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly",
+                      "kSecAttrSynchronizable as String] = false", "rotationRecordExists(enrollmentNativeJournalAccount)"):
+            self.assertIn(token, capture)
+        recovery = source.split("private static func recoverActivationBaselineUnderLease", 1)[1].split("static func reserveEnrollmentActivationIntent", 1)[0]
+        for token in ("SecItemAdd(", "SecItemDelete(", "SecItemUpdate(", "SharedProfileStore.save("):
+            self.assertNotIn(token, recovery)
+        journal = source.split("static func reserveEnrollmentNativeActivationJournal", 1)[1].split("static func persistEnrollmentOwnerIntent", 1)[0]
+        self.assertEqual(journal.count("recoverActivationBaselineUnderLease(expected:"), 2)
+        self.assertNotIn("originalProfile: ServerProfile", journal)
+        gate = source.split("static func requireCredentialStartupClear", 1)[1].split("private static func pskStageExists", 1)[0]
+        self.assertIn("rotationRecordExists(enrollmentBaselineAccount)", gate)
+        for path in (ROOT / "ios").rglob("*.swift"):
+            self.assertNotIn("reserveEnrollmentActivationBaseline(", path.read_text())
