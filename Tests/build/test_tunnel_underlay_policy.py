@@ -70,6 +70,21 @@ class TunnelUnderlayBoundaryTests(unittest.TestCase):
         self.assertIn('subnetMasks: ["255.255.255.255"]', settings)
         self.assertEqual(TUNNEL.count("networkSettings(profile: profile, remoteHost: pinnedHost)"), 1)
 
+    def test_v4_proposal_cannot_start_or_use_legacy_address(self):
+        self.assertIn("BoundPublicProfileV4", CONFIG)
+        self.assertIn("guard validated.enrollmentAddress == nil, load()?.enrollmentAddress == nil", CONFIG)
+        native = (ROOT / "Shared/NativeProfileBindingPolicy.swift").read_text()
+        self.assertIn("static let addressBoundVersion = 4", native)
+        self.assertIn("expectedVersion == requiredVersion || expectedVersion == pskRequiredVersion", native)
+        manager = (ROOT / "ios/AgentApp/VPN/TunnelManager.swift").read_text()
+        save = manager.split("func save(_ candidate:", 1)[1].split("func connect()", 1)[0]
+        self.assertLess(save.index("EnrollmentAddressBinding.permitsOrdinarySave("), save.index("preferenceJournal.begin()"))
+        self.assertIn("guard validated.enrollmentAddress == nil", TUNNEL)
+        self.assertIn("guard profile.enrollmentAddress == nil", TUNNEL)
+        plan = (ROOT / "Shared/EnrollmentAddressPlan.swift").read_text()
+        self.assertIn("candidate.enrollmentAddress = binding", plan)
+        self.assertNotIn("SharedProfileStore.save(", plan)
+
     def test_ddns_is_resolved_only_during_fresh_start(self):
         start = TUNNEL.split("func start(profile: ServerProfile", 1)[1].split(
             "private func startResolved(", 1

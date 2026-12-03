@@ -454,6 +454,13 @@ final class TunnelManager: NSObject, ObservableObject {
         } else {
             priorVerified = false
         }
+        guard EnrollmentAddressBinding.permitsOrdinarySave(
+            prior: persistedPrior?.enrollmentAddress, inMemory: profile?.enrollmentAddress,
+            candidate: validated.enrollmentAddress, nativeMetadata: nativeMetadata
+        ) else {
+            errorMessage = "Protected enrollment address requires authenticated activation or recovery."
+            return
+        }
         guard PeerPSKRequirement.permitsOrdinarySave(
             prior: persistedPrior?.requiredPSK ?? profile?.requiredPSK,
             priorServer: persistedPrior?.publicKey ?? profile?.publicKey,

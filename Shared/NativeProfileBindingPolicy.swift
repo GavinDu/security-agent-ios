@@ -7,6 +7,7 @@ import Foundation
 enum NativeProfileBindingPolicy {
     static let requiredVersion = 2
     static let pskRequiredVersion = 3
+    static let addressBoundVersion = 4
     private static let digestField = "publicProfileDigest"
     private static let versionField = "profileVersion"
 
@@ -18,6 +19,12 @@ enum NativeProfileBindingPolicy {
         metadata?[versionField] as? Int == pskRequiredVersion
     }
 
+    static func requiresAddressBinding(metadata: [String: Any]?) -> Bool {
+        metadata?[versionField] as? Int == addressBoundVersion
+    }
+
+    // V4 metadata/digest may be constructed for proposal/testing but must
+    // not authorize start until a durable authenticated activation exists.
     static func allowsStart(metadata: [String: Any]?, profileDigest: String?,
                             expectedVersion: Int = requiredVersion) -> Bool {
         guard expectedVersion == requiredVersion || expectedVersion == pskRequiredVersion,

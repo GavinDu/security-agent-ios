@@ -52,6 +52,36 @@ enum AgentConfigurationError: LocalizedError {
     }
 }
 
+/// Public enrollment marker, not an authorization capability. A decoded
+/// marker must never authorize a native write or tunnel start.
+struct EnrollmentAddressBinding: Codable, Equatable, Sendable {
+    let serverPublicKey: String
+    let clientPublicKey: String
+    let requestID: UUID
+    let transactionID: UUID
+    let rosterEpoch: UUID
+    let revision: UInt64
+    let slot: UInt8
+
+    func isValid(server: String) -> Bool {
+        let zero = "00000000-0000-0000-0000-000000000000"
+        return server == serverPublicKey &&
+            CanonicalWireGuardPublicKeyPolicy.accepts(serverPublicKey) &&
+            CanonicalWireGuardPublicKeyPolicy.accepts(clientPublicKey) &&
+            serverPublicKey != clientPublicKey &&
+            requestID.uuidString != zero && transactionID.uuidString != zero &&
+            rosterEpoch.uuidString != zero && revision > 0 && (2...254).contains(Int(slot))
+    }
+
+    /// V4 is deliberately not writable via ordinary pairing/settings,
+    /// including when only native metadata survives an interrupted write.
+    static func permitsOrdinarySave(prior: Self?, inMemory: Self?, candidate: Self?,
+        nativeMetadata: [String: Any]?) -> Bool {
+        prior == nil && inMemory == nil && candidate == nil &&
+            !NativeProfileBindingPolicy.requiresAddressBinding(metadata: nativeMetadata)
+    }
+}
+
 struct ServerProfile: Codable, Equatable {
     let publicKey: String
     let endpoint: String
@@ -59,9 +89,11 @@ struct ServerProfile: Codable, Equatable {
     var onDemand = false
     // Public transaction identity only; never a PSK or a secret digest.
     var requiredPSK: PeerPSKRequirement? = nil
+    var enrollmentAddress: EnrollmentAddressBinding? = nil
 
     var nativeBindingVersion: Int {
-        requiredPSK == nil ? NativeProfileBindingPolicy.requiredVersion : NativeProfileBindingPolicy.pskRequiredVersion
+        if enrollmentAddress != nil { return NativeProfileBindingPolicy.addressBoundVersion }
+        return requiredPSK == nil ? NativeProfileBindingPolicy.requiredVersion : NativeProfileBindingPolicy.pskRequiredVersion
     }
 
     func validated() throws -> ServerProfile {
@@ -70,6 +102,10 @@ struct ServerProfile: Codable, Equatable {
         }
         if let requiredPSK, !requiredPSK.isValid(serverPublicKey: publicKey) {
             throw AgentConfigurationError.invalidProfileData
+        }
+        if let enrollmentAddress {
+            guard enrollmentAddress.isValid(server: publicKey), routeMode == .split,
+                  !onDemand, requiredPSK == nil else { throw AgentConfigurationError.invalidProfileData }
         }
         // PacketTunnel resolves and pins safe numeric A/AAAA before installing split routes.
         guard !endpoint.isEmpty, !endpoint.contains(where: { $0.isWhitespace || $0.isNewline }),
@@ -109,6 +145,15 @@ struct ServerProfile: Codable, Equatable {
         let requiredPSK: PeerPSKRequirement
     }
 
+    private struct BoundPublicProfileV4: Encodable {
+        let version = 4
+        let publicKey: String
+        let endpoint: String
+        let routeMode: String
+        let onDemand: Bool
+        let enrollmentAddress: EnrollmentAddressBinding
+    }
+
     /// Binds the public profile stored by the app to the system VPN profile.
     /// Every target hashes the same validated JSON with sorted keys. The
     /// private WireGuard identity and optional PSK are never in this model.
@@ -123,7 +168,12 @@ struct ServerProfile: Codable, Equatable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let bytes: Data
-        if let requiredPSK = canonical.requiredPSK {
+        if let enrollmentAddress = canonical.enrollmentAddress {
+            bytes = try encoder.encode(BoundPublicProfileV4(
+                publicKey: canonical.publicKey, endpoint: canonical.endpoint,
+                routeMode: canonical.routeMode.rawValue, onDemand: canonical.onDemand,
+                enrollmentAddress: enrollmentAddress))
+        } else if let requiredPSK = canonical.requiredPSK {
             bytes = try encoder.encode(BoundPublicProfileV3(
                 publicKey: canonical.publicKey, endpoint: canonical.endpoint,
                 routeMode: canonical.routeMode.rawValue, onDemand: canonical.onDemand,
@@ -215,6 +265,11 @@ enum SharedProfileStore {
         let validated = try profile.validated()
         guard let defaults = UserDefaults(suiteName: AgentConstants.appGroup) else {
             throw AgentConfigurationError.missingAppGroup
+        }
+        // Ordinary store writer cannot persist or erase a V4 proposal.
+        // The future authorized activation owner needs a separate entry.
+        guard validated.enrollmentAddress == nil, load()?.enrollmentAddress == nil else {
+            throw AgentConfigurationError.preferenceRecoveryRequired
         }
         let bytes = try JSONEncoder().encode(validated)
         guard SharedProfileDataPolicy.accepts(bytes) else {
