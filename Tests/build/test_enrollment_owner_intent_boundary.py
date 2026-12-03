@@ -91,7 +91,11 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         for token in ("acquireCredentialMutationLease()", "EnrollmentActivationIntentPolicy.reserve(", "SecItemAdd(",
                       "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly", "kSecAttrSynchronizable as String] = false"):
             self.assertIn(token, reserve)
-        recovery = source.split("static func recoverEnrollmentActivationIntent", 1)[1].split("static func persistEnrollmentOwnerIntent", 1)[0]
+        recovery = source.split("static func recoverEnrollmentActivationIntent", 1)[1].split("private static func historicalActivationEvidence", 1)[0]
+        historical = source.split("private static func historicalActivationEvidence", 1)[1].split("static func reserveEnrollmentNativeActivationJournal", 1)[0]
+        for body in (recovery, historical):
+            for token in ("SecItemAdd(", "SecItemUpdate(", "SecItemDelete(", "SharedProfileStore.save("):
+                self.assertNotIn(token, body)
         self.assertIn("HistoricalReservation", recovery)
         self.assertNotIn("SecItemAdd(", recovery)
         gate = source.split("static func requireCredentialStartupClear", 1)[1].split("private static func pskStageExists", 1)[0]
