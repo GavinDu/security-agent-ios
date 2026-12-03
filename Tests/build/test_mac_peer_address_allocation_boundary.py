@@ -85,8 +85,23 @@ class MacPeerAllocationBoundaryTests(unittest.TestCase):
             self.assertIn(token, receipt)
         self.assertIn("case let .enroll(requestID, expected, clientPublicKey) = lease.intent", POLICY)
         self.assertNotIn("MacEnrollmentAddressReceipt", MAC)
+        owner_path = ROOT / "ios/AgentApp/VPN/EnrollmentNativeCallbackOwner.swift"
         for path in (ROOT / "ios").rglob("*.swift"):
-            self.assertNotIn("MacEnrollmentAddressReceipt", path.read_text())
+            source = path.read_text()
+            if path == owner_path:
+                # Only the independently expected context TYPE is admitted.
+                # Raw receipt parsing/verification is still outside this owner.
+                self.assertEqual(source.count("MacEnrollmentAddressReceipt.Expected"), 1)
+                self.assertIn("claim: VerifiedEnrollmentReceiptPolicy.Claim", source)
+                self.assertIn("SharedKeychain.makeEnrollmentNativeWriteSession(claim:", source)
+                source = source.replace("MacEnrollmentAddressReceipt.Expected", "")
+                for token in ("VerifiedEnrollmentReceiptPolicy.verify(", "VerifiedEnrollmentReceiptPolicy.claim(",
+                              "io.commitProfile(", "io.start(", "SharedProfileStore.save(", "startVPNTunnel("):
+                    self.assertNotIn(token, source)
+            else:
+                self.assertNotIn("makeEnrollmentNativeWriteSession(", source)
+                self.assertNotIn("EnrollmentNativeCallbackOwner(", source)
+            self.assertNotIn("MacEnrollmentAddressReceipt", source)
         self.assertIn("Committed enrollment public receipt and exact request context passed", SWIFT)
         self.assertIn("testEnrollmentRecoveryNeverIssuesReceiptWithoutOriginalRequestBinding", NATIVE)
 

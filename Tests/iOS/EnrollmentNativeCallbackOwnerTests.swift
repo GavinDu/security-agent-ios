@@ -190,4 +190,74 @@ final class EnrollmentNativeCallbackOwnerTests: XCTestCase {
         wait(for: [done], timeout: 3)
         XCTAssertEqual(loads, 2)
     }
+
+    func testAuthorizationLossBeforeSubmissionCannotSaveOrFinish() {
+        var io = NativeVPNOperations()
+        let baseline = manager()
+        io.readStatus = { _ in .disconnected }
+        io.loadAll = { $0([baseline], nil) }
+        io.save = { _, _ in XCTFail("must not submit after owner loss") }
+        let owner = EnrollmentNativeCallbackOwner(io: io)
+        let done = expectation(description: "pre-submit denial")
+        enum Denial: Error { case ownerLost }
+        var reserved = false
+        owner.run(makeSession: {
+            .init(prepare: { _ in reserved = true; return "candidate" },
+                  verifyBeforeSubmit: { _ in throw Denial.ownerLost },
+                  finish: { _ in XCTFail("denied operation cannot finish") })
+        }, completed: { result in
+            if case .failure(let error) = result {
+                XCTAssertTrue(error is Denial)
+            } else { XCTFail("must fail") }
+            done.fulfill()
+        })
+        wait(for: [done], timeout: 3)
+        XCTAssertTrue(reserved)
+        let configuration = baseline.protocolConfiguration as? NETunnelProviderProtocol
+        XCTAssertEqual(configuration?.providerConfiguration?["profileVersion"] as? Int, 2)
+    }
+
+    func testTimeoutDuringFreshReadbackRetainsCustodyAndNeverFinishes() {
+        var io = NativeVPNOperations()
+        let baseline = manager()
+        let candidate = manager(version: 4, digest: "candidate")
+        var inventory: NativeVPNOperations.InventoryReply?
+        var expire: (() -> Void)?
+        let reading = expectation(description: "candidate readback requested")
+        var loads = 0
+        io.readStatus = { _ in .disconnected }
+        io.loadAll = { reply in
+            loads += 1
+            if loads == 1 { reply([baseline], nil) }
+            else { inventory = reply; reading.fulfill() }
+        }
+        io.save = { _, reply in reply(nil) }
+        let sequencer = ProfileSaveSequencer(scheduleDeadline: { _, handler in expire = handler; return {} })
+        let owner = EnrollmentNativeCallbackOwner(io: io, sequencer: sequencer)
+        weak var witness: LeaseWitness?
+        var completions = 0
+        owner.run(makeSession: {
+            let retained = LeaseWitness()
+            witness = retained
+            return .init(prepare: { _ in withExtendedLifetime(retained) { "candidate" } },
+                verifyBeforeSubmit: { _ in withExtendedLifetime(retained) {} },
+                finish: { _ in withExtendedLifetime(retained) {}; XCTFail("late readback cannot finish") })
+        }, completed: { result in
+            if case .success = result { XCTFail("must time out") }
+            completions += 1
+        })
+        wait(for: [reading], timeout: 3)
+        expire?()
+        XCTAssertNotNil(witness)
+        XCTAssertTrue(sequencer.isAwaitingNativeCompletion)
+        XCTAssertEqual(completions, 1)
+        inventory?([candidate], nil)
+        let drained = expectation(description: "late inventory drained")
+        DispatchQueue.main.async { DispatchQueue.main.async { drained.fulfill() } }
+        wait(for: [drained], timeout: 3)
+        XCTAssertNil(witness)
+        XCTAssertFalse(sequencer.isBusy)
+        XCTAssertEqual(loads, 2)
+        XCTAssertEqual(completions, 1)
+    }
 }
