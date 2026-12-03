@@ -261,10 +261,21 @@ final class EnrollmentOwnerIntentPolicyTests: XCTestCase {
         XCTAssertThrowsError(try startJournal(interrupted: true))
         XCTAssertThrowsError(try startJournal()) { XCTAssertEqual($0 as? J.Failure, .alreadyReserved) }
         XCTAssertEqual(try inspect(), .baselineBoth)
+        let before = journal
+        journal = nil // independent attempt with an incorrect native baseline
+        observed = native(4, historical.candidateDigest)
+        XCTAssertThrowsError(try startJournal()) { XCTAssertEqual($0 as? J.Failure, .notBaseline) }
+        XCTAssertNil(journal)
+        journal = before
         observed = native(4, historical.candidateDigest)
         XCTAssertEqual(try inspect(), .nativeCandidateOnly)
         shared = candidate
         XCTAssertEqual(try inspect(), .candidateBoth)
+        var loads = 0
+        let drift = try J.recover(verifyOwner: {}, readEvidence: evidence, readProfile: { shared },
+            readNative: { loads += 1; return loads == 1 ? observed : native(2, digest) },
+            readJournal: { journal })
+        XCTAssertEqual(drift, .inconsistent)
         XCTAssertFalse(NativeProfileBindingPolicy.allowsStart(metadata: observed?.metadata,
             profileDigest: historical.candidateDigest, expectedVersion: 4))
         observed = native(2, digest)
