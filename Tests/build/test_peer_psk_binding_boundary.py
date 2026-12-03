@@ -61,7 +61,8 @@ class PeerPSKBindingBoundaryTests(unittest.TestCase):
         self.assertNotIn("SecItem", source)
         for directory in ("ios", "macos"):
             for path in (ROOT / directory).rglob("*.swift"):
-                self.assertNotIn("PeerPSKConfidentialEnvelope(", path.read_text())
+                if path != ROOT / "macos/AgentMac/MacPSKIssuerSession.swift":
+                    self.assertNotIn("PeerPSKConfidentialEnvelope(", path.read_text())
         self.assertIn("peer_psk_confidential_envelope_smoke.swift",
                       (ROOT / ".github/workflows/validate.yml").read_text())
         self.assertTrue((ROOT / "Tests/iOS/PeerPSKConfidentialEnvelopeTests.swift").exists())
@@ -130,3 +131,18 @@ class PeerPSKBindingBoundaryTests(unittest.TestCase):
             self.assertIn(token, policy)
         for path in (ROOT / "ios").rglob("*.swift"):
             self.assertNotIn("reservePSKInstallationIntent(", path.read_text())
+
+    def test_mac_issuer_stages_before_encryption_and_confirms_under_owner(self):
+        policy = (ROOT / "macos/AgentMac/MacPSKIssuerSession.swift").read_text()
+        self.assertLess(policy.index("PeerPSKBindingPolicy.stageInitial("), policy.index("await envelope.seal(secret)"))
+        self.assertIn("mode: .freshEnvelope", policy)
+        self.assertIn("PeerPSKBindingPolicy.recoverInitial(", policy)
+        self.assertIn("phase = .terminal", policy)
+        self.assertIn("try checkStage(exact)", policy)
+        store = (ROOT / "macos/AgentMac/MacPSKIssuerStore.swift").read_text()
+        for token in ("kSecUseDataProtectionKeychain", "kSecAttrAccessibleWhenUnlockedThisDeviceOnly",
+                      "kSecAttrSynchronizable as String: false", "SecItemAdd(", "errSecDuplicateItem"):
+            self.assertIn(token, store)
+        for token in ("SecItemUpdate(", "SecItemDelete(", "UserDefaults"):
+            self.assertNotIn(token, store)
+        self.assertIn("mac_psk_issuer_smoke.swift", (ROOT / ".github/workflows/validate.yml").read_text())
