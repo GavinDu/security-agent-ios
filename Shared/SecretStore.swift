@@ -16,6 +16,7 @@ enum SharedKeychain {
     private static let pskStageAccount = "wireguard.preSharedKey.stage.v1"
     private static let pskInstallationEvidenceAccount = "wireguard.preSharedKey.installation-evidence.v1"
     private static let pskInstallationIntentAccount = "wireguard.preSharedKey.installation-intent.v1"
+    private static let enrollmentActivationAccount = "wireguard.enrollment.activation-intent.v1"
 
     enum KeychainError: LocalizedError {
         case missingAccessGroup
@@ -145,6 +146,57 @@ enum SharedKeychain {
         return data
     }
 
+    /// Trusted transaction owner only; the native snapshot callback must
+    /// be synchronous, freshly verified and fenced. No native write here.
+    static func reserveEnrollmentActivationIntent(claim: VerifiedEnrollmentReceiptPolicy.Claim,
+        expected: MacEnrollmentAddressReceipt.Expected, daemonGeneration: UUID, baselineDigest: String,
+        readNative: () throws -> [String: Any]?) throws {
+        let lease = try acquireCredentialMutationLease()
+        defer { withExtendedLifetime(lease) {} }
+        let suffix = expected.requestID.uuidString.lowercased()
+        try EnrollmentActivationIntentPolicy.reserve(claim: claim, expected: expected,
+            generation: daemonGeneration, baselineDigest: baselineDigest,
+            readProfile: {
+                guard let profile = SharedProfileStore.load() else { throw AgentConfigurationError.missingProfile }
+                return profile
+            }, readNative: readNative, readPin: {
+                try Task.checkCancellation()
+                return try activationBaselinePin(server: expected.serverPublicKey, client: expected.clientPublicKey)
+            }, readIntent: { try readDeviceOnlyEnrollmentPin("wireguard.enrollment.intent.v1." + suffix) },
+            readClaim: { try readDeviceOnlyEnrollmentPin("wireguard.enrollment.claim.v1." + suffix) },
+            readReservation: { try readDeviceOnlyEnrollmentPin(enrollmentActivationAccount) },
+            insertIfAbsent: { bytes in
+                var q = try query(enrollmentActivationAccount)
+                q[kSecValueData as String] = bytes
+                q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+                q[kSecAttrSynchronizable as String] = false
+                switch SecItemAdd(q as CFDictionary, nil) {
+                case errSecSuccess: return .inserted
+                case errSecDuplicateItem: return .alreadyExists
+                case let status: throw KeychainError.osStatus(status)
+                }
+            })
+    }
+
+    /// Read-only pre-write recovery. A partial native write needs a future
+    /// journal owner; do not clear the reservation or retry activation.
+    static func recoverEnrollmentActivationIntent(expected: MacEnrollmentAddressReceipt.Expected,
+        daemonGeneration: UUID, baselineDigest: String, readNative: () throws -> [String: Any]?)
+        throws -> EnrollmentActivationIntentPolicy.HistoricalReservation {
+        let lease = try acquireCredentialMutationLease()
+        defer { withExtendedLifetime(lease) {} }
+        let suffix = expected.requestID.uuidString.lowercased()
+        return try EnrollmentActivationIntentPolicy.recover(expected: expected,
+            generation: daemonGeneration, baselineDigest: baselineDigest, readProfile: {
+                guard let profile = SharedProfileStore.load() else { throw AgentConfigurationError.missingProfile }
+                return profile
+            }, readNative: readNative, readPin: {
+                try activationBaselinePin(server: expected.serverPublicKey, client: expected.clientPublicKey)
+            }, readIntent: { try readDeviceOnlyEnrollmentPin("wireguard.enrollment.intent.v1." + suffix) },
+            readClaim: { try readDeviceOnlyEnrollmentPin("wireguard.enrollment.claim.v1." + suffix) },
+            readReservation: { try readDeviceOnlyEnrollmentPin(enrollmentActivationAccount) })
+    }
+
     /// Persist independently authorized owner context before any exchange.
     /// Both cooperating credential locks and clear preference journal are
     /// mandatory. No network dispatch, claim or profile activation.
@@ -223,7 +275,7 @@ enum SharedKeychain {
                 .publicKey.rawRepresentation.base64EncodedString()
             guard active == confirmed.clientPublicKey,
                   let profile = SharedProfileStore.load(),
-                  profile.publicKey == confirmed.serverPublicKey, profile.requiredPSK == nil, profile.enrollmentAddress == nil,
+                  profile.publicKey == confirmed.serverPublicKey, profile.requiredPSK == nil, profile.enrollmentAddress == nil, try !rotationRecordExists(enrollmentActivationAccount),
                   try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
                   try read(pskStageAccount) == nil, try !rotationRecordExists(pskInstallationEvidenceAccount), try !rotationRecordExists(pskInstallationIntentAccount), try read(rotationStageAccount) == nil,
                   try read(rotationIntentAccount) == nil, try !rotationRecordExists(rotationDispatchAccount), try !rotationRecordExists(rotationOutcomeAccount)
@@ -278,6 +330,15 @@ enum SharedKeychain {
     /// Read-only local precondition for future authenticated enrollment.
     /// Never generate an identity, migrate a pin, or write preferences here.
     private static func freshnessPin(server: String, client: String) throws -> Data {
+        guard try !rotationRecordExists(enrollmentActivationAccount) else {
+            throw AgentConfigurationError.preferenceRecoveryRequired
+        }
+        return try activationBaselinePin(server: server, client: client)
+    }
+
+    // The activation owner alone may inspect the unchanged baseline
+    // with an existing reservation; never bypass other credential gates.
+    private static func activationBaselinePin(server: String, client: String) throws -> Data {
         let active = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: existingIdentity())
             .publicKey.rawRepresentation.base64EncodedString()
         guard active == client, let profile = SharedProfileStore.load(),
@@ -390,7 +451,7 @@ enum SharedKeychain {
                 .publicKey.rawRepresentation.base64EncodedString()
             guard active == verified.clientPublicKey,
                   let profile = SharedProfileStore.load(),
-                  profile.publicKey == verified.serverPublicKey, profile.requiredPSK == nil, profile.enrollmentAddress == nil,
+                  profile.publicKey == verified.serverPublicKey, profile.requiredPSK == nil, profile.enrollmentAddress == nil, try !rotationRecordExists(enrollmentActivationAccount),
                   try existingEnrollmentSigningPin(server: verified.serverPublicKey,
                     client: verified.clientPublicKey) == verified.signingPublicKey,
                   try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
@@ -472,6 +533,9 @@ enum SharedKeychain {
     /// Presence of either unresolved credential transaction blocks startup.
     /// This is not atomic with other processes and does not quiesce sessions.
     static func requireCredentialStartupClear() throws {
+        guard try !rotationRecordExists(enrollmentActivationAccount) else {
+            throw AgentConfigurationError.preferenceRecoveryRequired
+        }
         do {
             try IdentityRotationIntentPolicy.requireClearForStartup(
                 stageExists: { try rotationRecordExists(rotationStageAccount) },
@@ -587,7 +651,7 @@ enum SharedKeychain {
             .publicKey.rawRepresentation.base64EncodedString()
         guard active == requirement.clientPublicKey,
               let profile = SharedProfileStore.load(),
-              profile.publicKey == serverPublicKey, profile.requiredPSK == nil, profile.enrollmentAddress == nil,
+              profile.publicKey == serverPublicKey, profile.requiredPSK == nil, profile.enrollmentAddress == nil, try !rotationRecordExists(enrollmentActivationAccount),
               try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
               try read(rotationStageAccount) == nil,
               try read(rotationIntentAccount) == nil, try !rotationRecordExists(rotationDispatchAccount), try !rotationRecordExists(rotationOutcomeAccount) else { throw KeychainError.invalidSecret }
@@ -675,7 +739,7 @@ enum SharedKeychain {
     /// a coordinated authenticated protocol, not this unprotected stage.
     private static func rotationActivePublicKey(binding: IdentityRotationStagePolicy.Binding) throws -> String {
         guard let profile = SharedProfileStore.load(),
-              profile.publicKey == binding.serverPublicKey, profile.requiredPSK == nil, profile.enrollmentAddress == nil,
+              profile.publicKey == binding.serverPublicKey, profile.requiredPSK == nil, profile.enrollmentAddress == nil, try !rotationRecordExists(enrollmentActivationAccount),
               try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
               try read(pskStageAccount) == nil, try !rotationRecordExists(pskInstallationEvidenceAccount), try !rotationRecordExists(pskInstallationIntentAccount) else { throw KeychainError.invalidSecret }
         return try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: existingIdentity())
