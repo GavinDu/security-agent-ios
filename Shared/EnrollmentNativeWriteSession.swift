@@ -6,5 +6,6 @@ import Foundation
 /// No activation or App Group publication API.
 struct EnrollmentNativeWriteSession {
     let prepare: (NativePreferenceCommitSnapshot) throws -> String
+    let verifyBeforeSubmit: (NativePreferenceCommitSnapshot) throws -> Void
     let finish: (NativePreferenceCommitSnapshot) throws -> Void
 }

@@ -11,7 +11,7 @@ final class EnrollmentNativeCallbackOwner {
     private var session: EnrollmentNativeWriteSession?
     private var used = false
     private var candidateDigest: String?
-    private var candidateSnapshot: NativePreferenceCommitSnapshot?
+    private var candidateManager: NETunnelProviderManager?
 
     init(io: NativeVPNOperations = NativeVPNOperations(), sequencer: ProfileSaveSequencer = ProfileSaveSequencer()) {
         self.io = io
@@ -64,6 +64,10 @@ final class EnrollmentNativeCallbackOwner {
                               self.io.status(manager) == .disconnected else {
                             throw AgentConfigurationError.nativeProfileMismatch
                         }
+                        try session.verifyBeforeSubmit(self.snapshot(manager))
+                        guard self.io.status(manager) == .disconnected else {
+                            throw AgentConfigurationError.nativeProfileMismatch
+                        }
                         // Change only the public digest/version on the unique
                         // disconnected exact baseline; no secret or new routes.
                         configuration.providerConfiguration = NativeProfileBindingPolicy.metadata(
@@ -99,7 +103,7 @@ final class EnrollmentNativeCallbackOwner {
                               native.metadata?["publicProfileDigest"] as? String == digest else {
                             throw AgentConfigurationError.nativeProfileMismatch
                         }
-                        self.candidateSnapshot = native
+                        self.candidateManager = manager
                         reply(nil)
                     } catch { reply(error) }
                 }
@@ -107,17 +111,19 @@ final class EnrollmentNativeCallbackOwner {
         }, commitPublicProfile: {
             // The sequencer's final callback only verifies native readback
             // and retires the generic OS-write marker. No public profile write.
-            guard let session = self.session, let native = self.candidateSnapshot else {
+            guard let session = self.session, let manager = self.candidateManager,
+                  self.io.status(manager) == .disconnected else {
                 throw AgentConfigurationError.preferenceRecoveryRequired
             }
+            let native = self.snapshot(manager)
             try session.finish(native)
         }, nativeSettledAfterTimeout: {
             self.session = nil
-            self.candidateSnapshot = nil
+            self.candidateManager = nil
         }, completed: { result in
             if !self.sequencer.isAwaitingNativeCompletion {
                 self.session = nil
-                self.candidateSnapshot = nil
+                self.candidateManager = nil
             }
             completed(result)
         })

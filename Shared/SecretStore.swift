@@ -207,6 +207,19 @@ enum SharedKeychain {
             try checkOwner()
             guard custody.journal.state == .pending(token) else { throw AgentConfigurationError.preferenceRecoveryRequired }
             return exact.candidateDigest
+        }, verifyBeforeSubmit: { native in
+            try checkOwner()
+            guard let token = custody.token, let exact = custody.evidence,
+                  custody.journal.state == .pending(token), try evidence() == exact else {
+                throw AgentConfigurationError.preferenceRecoveryRequired
+            }
+            try verifyDispatch()
+            guard EnrollmentNativeActivationJournalPolicy.observe(exact, profile: SharedProfileStore.load(),
+                native: native) == .baselineBoth else { throw AgentConfigurationError.nativeProfileMismatch }
+            try checkOwner()
+            guard custody.journal.state == .pending(token), try evidence() == exact else {
+                throw AgentConfigurationError.preferenceRecoveryRequired
+            }
         }, finish: { native in
             try checkOwner()
             guard let token = custody.token, let exact = custody.evidence,

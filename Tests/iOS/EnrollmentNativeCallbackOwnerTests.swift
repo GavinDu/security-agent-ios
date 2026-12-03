@@ -50,6 +50,9 @@ final class EnrollmentNativeCallbackOwnerTests: XCTestCase {
                 XCTAssertEqual(native.metadata?["profileVersion"] as? Int, 2)
                 events.append("reserve-and-mark")
                 return "candidate"
+            }, verifyBeforeSubmit: { native in
+                XCTAssertEqual(native.metadata?["profileVersion"] as? Int, 2)
+                events.append("verify-before-submit")
             }, finish: { native in
                 XCTAssertEqual(native.metadata?["profileVersion"] as? Int, 4)
                 events.append("verified-native-only")
@@ -63,12 +66,12 @@ final class EnrollmentNativeCallbackOwnerTests: XCTestCase {
         initial?([baseline], nil)
         initial?([baseline], nil)
         wait(for: [saving], timeout: 3)
-        XCTAssertEqual(events, ["lease", "inventory", "reserve-and-mark", "save"])
+        XCTAssertEqual(events, ["lease", "inventory", "reserve-and-mark", "verify-before-submit", "save"])
         save?(nil)
         wait(for: [reloading], timeout: 3)
         inventory?([candidate], nil)
         wait(for: [done], timeout: 3)
-        XCTAssertEqual(events, ["lease", "inventory", "reserve-and-mark", "save", "inventory", "verified-native-only"])
+        XCTAssertEqual(events, ["lease", "inventory", "reserve-and-mark", "verify-before-submit", "save", "inventory", "verified-native-only"])
     }
 
     func testTimeoutBeforeInventoryCannotSubmitAndLateCallbackOnlySettles() {
@@ -83,6 +86,7 @@ final class EnrollmentNativeCallbackOwnerTests: XCTestCase {
         var completions = 0
         owner.run(makeSession: {
             .init(prepare: { _ in XCTFail("no reservation after timeout"); return "candidate" },
+                  verifyBeforeSubmit: { _ in XCTFail("no submission") },
                   finish: { _ in XCTFail("no finish") })
         }, completed: { result in
             if case .success = result { XCTFail("must fail") }
@@ -109,11 +113,81 @@ final class EnrollmentNativeCallbackOwnerTests: XCTestCase {
         let done = expectation(description: "duplicate rejected")
         owner.run(makeSession: {
             .init(prepare: { _ in XCTFail("duplicate must not reserve"); return "candidate" },
+                  verifyBeforeSubmit: { _ in XCTFail("no submission") },
                   finish: { _ in XCTFail("no finish") })
         }, completed: { result in
             if case .success = result { XCTFail("must fail") }
             done.fulfill()
         })
         wait(for: [done], timeout: 3)
+    }
+
+    private final class LeaseWitness {}
+
+    func testTimedOutSaveRetainsSessionUntilLateCallbackAndNeverReloads() {
+        var io = NativeVPNOperations()
+        let baseline = manager()
+        var save: NativeVPNOperations.WriteReply?
+        var expire: (() -> Void)?
+        var loads = 0
+        let saving = expectation(description: "save submitted")
+        io.readStatus = { _ in .disconnected }
+        io.loadAll = { reply in
+            loads += 1
+            XCTAssertEqual(loads, 1)
+            reply([baseline], nil)
+        }
+        io.save = { _, reply in save = reply; saving.fulfill() }
+        let sequencer = ProfileSaveSequencer(scheduleDeadline: { _, handler in expire = handler; return {} })
+        let owner = EnrollmentNativeCallbackOwner(io: io, sequencer: sequencer)
+        weak var witness: LeaseWitness?
+        var completions = 0
+        owner.run(makeSession: {
+            let retained = LeaseWitness()
+            witness = retained
+            return .init(prepare: { _ in withExtendedLifetime(retained) { "candidate" } },
+                verifyBeforeSubmit: { _ in withExtendedLifetime(retained) {} },
+                finish: { _ in withExtendedLifetime(retained) {}; XCTFail("timeout cannot finish") })
+        }, completed: { result in
+            if case .success = result { XCTFail("must time out") }
+            completions += 1
+        })
+        wait(for: [saving], timeout: 3)
+        expire?()
+        XCTAssertNotNil(witness)
+        XCTAssertTrue(sequencer.isAwaitingNativeCompletion)
+        XCTAssertEqual(completions, 1)
+        save?(nil)
+        let drained = expectation(description: "late save drained")
+        DispatchQueue.main.async { drained.fulfill() }
+        wait(for: [drained], timeout: 3)
+        XCTAssertNil(witness)
+        XCTAssertFalse(sequencer.isBusy)
+        XCTAssertEqual(loads, 1)
+        XCTAssertEqual(completions, 1)
+    }
+
+    func testWrongCandidateReadbackNeverFinishes() {
+        var io = NativeVPNOperations()
+        let baseline = manager()
+        let wrong = manager(version: 4, digest: "substituted")
+        var loads = 0
+        io.readStatus = { _ in .disconnected }
+        io.loadAll = { reply in
+            loads += 1
+            reply([loads == 1 ? baseline : wrong], nil)
+        }
+        io.save = { _, reply in reply(nil) }
+        let owner = EnrollmentNativeCallbackOwner(io: io)
+        let done = expectation(description: "wrong readback rejected")
+        owner.run(makeSession: {
+            .init(prepare: { _ in "candidate" }, verifyBeforeSubmit: { _ in },
+                  finish: { _ in XCTFail("mismatch cannot finish") })
+        }, completed: { result in
+            if case .success = result { XCTFail("must fail") }
+            done.fulfill()
+        })
+        wait(for: [done], timeout: 3)
+        XCTAssertEqual(loads, 2)
     }
 }
