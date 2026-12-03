@@ -17,6 +17,7 @@ enum SharedKeychain {
     private static let pskInstallationEvidenceAccount = "wireguard.preSharedKey.installation-evidence.v1"
     private static let pskInstallationIntentAccount = "wireguard.preSharedKey.installation-intent.v1"
     private static let enrollmentActivationAccount = "wireguard.enrollment.activation-intent.v1"
+    private static let enrollmentNativeJournalAccount = "wireguard.enrollment.native-activation-journal.v1"
 
     enum KeychainError: LocalizedError {
         case missingAccessGroup
@@ -153,6 +154,9 @@ enum SharedKeychain {
         readNative: () throws -> [String: Any]?) throws {
         let lease = try acquireCredentialMutationLease()
         defer { withExtendedLifetime(lease) {} }
+        guard try !rotationRecordExists(enrollmentNativeJournalAccount) else {
+            throw AgentConfigurationError.preferenceRecoveryRequired
+        }
         let suffix = expected.requestID.uuidString.lowercased()
         try EnrollmentActivationIntentPolicy.reserve(claim: claim, expected: expected,
             generation: daemonGeneration, baselineDigest: baselineDigest,
@@ -195,6 +199,63 @@ enum SharedKeychain {
             }, readIntent: { try readDeviceOnlyEnrollmentPin("wireguard.enrollment.intent.v1." + suffix) },
             readClaim: { try readDeviceOnlyEnrollmentPin("wireguard.enrollment.claim.v1." + suffix) },
             readReservation: { try readDeviceOnlyEnrollmentPin(enrollmentActivationAccount) })
+    }
+
+    /// Future trusted native owner only. The original profile and expected
+    /// context must be independently known, not derived from a journal.
+    /// No asynchronous preference operations under these local leases.
+    private static func historicalActivationEvidence(expected: MacEnrollmentAddressReceipt.Expected,
+        generation: UUID, baselineDigest: String, originalProfile: ServerProfile)
+        throws -> EnrollmentActivationIntentPolicy.HistoricalReservation {
+        let suffix = expected.requestID.uuidString.lowercased()
+        return try EnrollmentActivationIntentPolicy.recoverHistorical(expected: expected, generation: generation,
+            baselineDigest: baselineDigest, originalProfile: originalProfile,
+            readPin: { try activationEvidencePin(server: expected.serverPublicKey, client: expected.clientPublicKey) },
+            readIntent: { try readDeviceOnlyEnrollmentPin("wireguard.enrollment.intent.v1." + suffix) },
+            readClaim: { try readDeviceOnlyEnrollmentPin("wireguard.enrollment.claim.v1." + suffix) },
+            readReservation: { try readDeviceOnlyEnrollmentPin(enrollmentActivationAccount) })
+    }
+
+    static func reserveEnrollmentNativeActivationJournal(expected: MacEnrollmentAddressReceipt.Expected,
+        generation: UUID, baselineDigest: String, originalProfile: ServerProfile,
+        verifyOwner: () throws -> Void, readNative: () throws -> NativePreferenceCommitSnapshot?) throws {
+        let lease = try acquireCredentialMutationLease()
+        defer { withExtendedLifetime(lease) {} }
+        try EnrollmentNativeActivationJournalPolicy.reserve(verifyOwner: {
+            try Task.checkCancellation()
+            try verifyOwner()
+        }, readEvidence: {
+            try historicalActivationEvidence(expected: expected, generation: generation,
+                baselineDigest: baselineDigest, originalProfile: originalProfile)
+        }, readProfile: { SharedProfileStore.load() }, readNative: readNative,
+        readJournal: { try readDeviceOnlyEnrollmentPin(enrollmentNativeJournalAccount) },
+        insertIfAbsent: { bytes in
+            var q = try query(enrollmentNativeJournalAccount)
+            q[kSecValueData as String] = bytes
+            q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            q[kSecAttrSynchronizable as String] = false
+            switch SecItemAdd(q as CFDictionary, nil) {
+            case errSecSuccess: return .inserted
+            case errSecDuplicateItem: return .alreadyExists
+            case let status: throw KeychainError.osStatus(status)
+            }
+        })
+    }
+
+    /// Existing preference journal must be clear: an outstanding OS
+    /// callback remains blocked and cannot be interpreted as cancellation.
+    /// Observation does not repair either store or clear any marker.
+    static func recoverEnrollmentNativeActivationJournal(expected: MacEnrollmentAddressReceipt.Expected,
+        generation: UUID, baselineDigest: String, originalProfile: ServerProfile,
+        verifyOwner: () throws -> Void, readNative: () throws -> NativePreferenceCommitSnapshot?)
+        throws -> EnrollmentNativeActivationJournalPolicy.Observation {
+        let lease = try acquireCredentialMutationLease()
+        defer { withExtendedLifetime(lease) {} }
+        return try EnrollmentNativeActivationJournalPolicy.recover(verifyOwner: verifyOwner, readEvidence: {
+            try historicalActivationEvidence(expected: expected, generation: generation,
+                baselineDigest: baselineDigest, originalProfile: originalProfile)
+        }, readProfile: { SharedProfileStore.load() }, readNative: readNative,
+        readJournal: { try readDeviceOnlyEnrollmentPin(enrollmentNativeJournalAccount) })
     }
 
     /// Persist independently authorized owner context before any exchange.
@@ -275,7 +336,7 @@ enum SharedKeychain {
                 .publicKey.rawRepresentation.base64EncodedString()
             guard active == confirmed.clientPublicKey,
                   let profile = SharedProfileStore.load(),
-                  profile.publicKey == confirmed.serverPublicKey, profile.requiredPSK == nil, profile.enrollmentAddress == nil, try !rotationRecordExists(enrollmentActivationAccount),
+                  profile.publicKey == confirmed.serverPublicKey, profile.requiredPSK == nil, profile.enrollmentAddress == nil, try !rotationRecordExists(enrollmentActivationAccount), try !rotationRecordExists(enrollmentNativeJournalAccount),
                   try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
                   try read(pskStageAccount) == nil, try !rotationRecordExists(pskInstallationEvidenceAccount), try !rotationRecordExists(pskInstallationIntentAccount), try read(rotationStageAccount) == nil,
                   try read(rotationIntentAccount) == nil, try !rotationRecordExists(rotationDispatchAccount), try !rotationRecordExists(rotationOutcomeAccount)
@@ -330,7 +391,7 @@ enum SharedKeychain {
     /// Read-only local precondition for future authenticated enrollment.
     /// Never generate an identity, migrate a pin, or write preferences here.
     private static func freshnessPin(server: String, client: String) throws -> Data {
-        guard try !rotationRecordExists(enrollmentActivationAccount) else {
+        guard try !rotationRecordExists(enrollmentActivationAccount), try !rotationRecordExists(enrollmentNativeJournalAccount) else {
             throw AgentConfigurationError.preferenceRecoveryRequired
         }
         return try activationBaselinePin(server: server, client: client)
@@ -339,10 +400,17 @@ enum SharedKeychain {
     // The activation owner alone may inspect the unchanged baseline
     // with an existing reservation; never bypass other credential gates.
     private static func activationBaselinePin(server: String, client: String) throws -> Data {
+        guard let profile = SharedProfileStore.load(), profile.publicKey == server,
+              profile.requiredPSK == nil, profile.enrollmentAddress == nil else { throw KeychainError.invalidSecret }
+        return try activationEvidencePin(server: server, client: client)
+    }
+
+    /// Historical evidence only. The current profile may be partially
+    /// changed; active identity and competing credentials must not drift.
+    private static func activationEvidencePin(server: String, client: String) throws -> Data {
         let active = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: existingIdentity())
             .publicKey.rawRepresentation.base64EncodedString()
-        guard active == client, let profile = SharedProfileStore.load(),
-              profile.publicKey == server, profile.requiredPSK == nil, profile.enrollmentAddress == nil,
+        guard active == client,
               try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
               try read(pskStageAccount) == nil, try !rotationRecordExists(pskInstallationEvidenceAccount), try !rotationRecordExists(pskInstallationIntentAccount), try read(rotationStageAccount) == nil,
               try read(rotationIntentAccount) == nil, try !rotationRecordExists(rotationDispatchAccount), try !rotationRecordExists(rotationOutcomeAccount)
@@ -451,7 +519,7 @@ enum SharedKeychain {
                 .publicKey.rawRepresentation.base64EncodedString()
             guard active == verified.clientPublicKey,
                   let profile = SharedProfileStore.load(),
-                  profile.publicKey == verified.serverPublicKey, profile.requiredPSK == nil, profile.enrollmentAddress == nil, try !rotationRecordExists(enrollmentActivationAccount),
+                  profile.publicKey == verified.serverPublicKey, profile.requiredPSK == nil, profile.enrollmentAddress == nil, try !rotationRecordExists(enrollmentActivationAccount), try !rotationRecordExists(enrollmentNativeJournalAccount),
                   try existingEnrollmentSigningPin(server: verified.serverPublicKey,
                     client: verified.clientPublicKey) == verified.signingPublicKey,
                   try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
@@ -533,7 +601,7 @@ enum SharedKeychain {
     /// Presence of either unresolved credential transaction blocks startup.
     /// This is not atomic with other processes and does not quiesce sessions.
     static func requireCredentialStartupClear() throws {
-        guard try !rotationRecordExists(enrollmentActivationAccount) else {
+        guard try !rotationRecordExists(enrollmentActivationAccount), try !rotationRecordExists(enrollmentNativeJournalAccount) else {
             throw AgentConfigurationError.preferenceRecoveryRequired
         }
         do {
@@ -651,7 +719,7 @@ enum SharedKeychain {
             .publicKey.rawRepresentation.base64EncodedString()
         guard active == requirement.clientPublicKey,
               let profile = SharedProfileStore.load(),
-              profile.publicKey == serverPublicKey, profile.requiredPSK == nil, profile.enrollmentAddress == nil, try !rotationRecordExists(enrollmentActivationAccount),
+              profile.publicKey == serverPublicKey, profile.requiredPSK == nil, profile.enrollmentAddress == nil, try !rotationRecordExists(enrollmentActivationAccount), try !rotationRecordExists(enrollmentNativeJournalAccount),
               try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
               try read(rotationStageAccount) == nil,
               try read(rotationIntentAccount) == nil, try !rotationRecordExists(rotationDispatchAccount), try !rotationRecordExists(rotationOutcomeAccount) else { throw KeychainError.invalidSecret }
@@ -739,7 +807,7 @@ enum SharedKeychain {
     /// a coordinated authenticated protocol, not this unprotected stage.
     private static func rotationActivePublicKey(binding: IdentityRotationStagePolicy.Binding) throws -> String {
         guard let profile = SharedProfileStore.load(),
-              profile.publicKey == binding.serverPublicKey, profile.requiredPSK == nil, profile.enrollmentAddress == nil, try !rotationRecordExists(enrollmentActivationAccount),
+              profile.publicKey == binding.serverPublicKey, profile.requiredPSK == nil, profile.enrollmentAddress == nil, try !rotationRecordExists(enrollmentActivationAccount), try !rotationRecordExists(enrollmentNativeJournalAccount),
               try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
               try read(pskStageAccount) == nil, try !rotationRecordExists(pskInstallationEvidenceAccount), try !rotationRecordExists(pskInstallationIntentAccount) else { throw KeychainError.invalidSecret }
         return try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: existingIdentity())

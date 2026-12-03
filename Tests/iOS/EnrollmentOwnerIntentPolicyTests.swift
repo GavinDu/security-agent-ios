@@ -226,5 +226,61 @@ final class EnrollmentOwnerIntentPolicyTests: XCTestCase {
         XCTAssertThrowsError(try reserve())
         XCTAssertEqual(try recover(gen: generation, native: metadata).binding, historical.binding)
         XCTAssertEqual(writes, 2)
+
+        // Reconstruct the exact historical intent independently of the
+        // current stores, then exercise native-first observation boundaries.
+        typealias J = EnrollmentNativeActivationJournalPolicy
+        func evidence() throws -> A.HistoricalReservation {
+            try A.recoverHistorical(expected: expected, generation: generation,
+                baselineDigest: digest, originalProfile: profile, readPin: { pin },
+                readIntent: { intent }, readClaim: { claimBytes }, readReservation: { reservation })
+        }
+        var journal: Data?
+        var shared: ServerProfile? = profile
+        var candidate = profile
+        candidate.enrollmentAddress = historical.binding
+        func native(_ version: Int, _ digest: String) -> NativePreferenceCommitSnapshot {
+            .init(providerBundleIdentifier: AgentConstants.tunnelBundleID,
+                serverAddress: profile.endpoint, metadata: NativeProfileBindingPolicy.metadata(for: digest, version: version),
+                isEnabled: true, isOnDemandEnabled: false, onDemandRuleCount: 0, onDemandUsesConnectRule: false)
+        }
+        var observed: NativePreferenceCommitSnapshot? = native(2, digest)
+        func startJournal(interrupted: Bool = false) throws {
+            try J.reserve(verifyOwner: {}, readEvidence: evidence, readProfile: { shared },
+                readNative: { observed }, readJournal: { journal }, insertIfAbsent: {
+                    journal = $0
+                    if interrupted { throw Interrupted.write }
+                    return .inserted
+                })
+        }
+        func inspect() throws -> J.Observation {
+            try J.recover(verifyOwner: {}, readEvidence: evidence, readProfile: { shared },
+                readNative: { observed }, readJournal: { journal })
+        }
+        XCTAssertThrowsError(try inspect())
+        XCTAssertThrowsError(try startJournal(interrupted: true))
+        XCTAssertThrowsError(try startJournal()) { XCTAssertEqual($0 as? J.Failure, .alreadyReserved) }
+        XCTAssertEqual(try inspect(), .baselineBoth)
+        observed = native(4, historical.candidateDigest)
+        XCTAssertEqual(try inspect(), .nativeCandidateOnly)
+        shared = candidate
+        XCTAssertEqual(try inspect(), .candidateBoth)
+        XCTAssertFalse(NativeProfileBindingPolicy.allowsStart(metadata: observed?.metadata,
+            profileDigest: historical.candidateDigest, expectedVersion: 4))
+        observed = native(2, digest)
+        XCTAssertEqual(try inspect(), .inconsistent)
+        observed = nil
+        XCTAssertEqual(try inspect(), .inconsistent)
+        shared = nil
+        observed = native(4, historical.candidateDigest)
+        XCTAssertEqual(try inspect(), .inconsistent)
+        let originalJournal = journal
+        journal = Data([0])
+        XCTAssertThrowsError(try inspect())
+        journal = originalJournal
+        let originalReservation = reservation
+        reservation = nil
+        XCTAssertThrowsError(try inspect())
+        reservation = originalReservation
     }
 }
