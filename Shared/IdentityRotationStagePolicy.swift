@@ -93,6 +93,34 @@ enum IdentityRotationStagePolicy {
                                 derivePublicKey: derivePublicKey)
     }
 
+    /// Trusted synchronous native custody only. The caller holds the exact
+    /// cooperative credential fence for the entire operation and must not
+    /// copy the secret or perform blocking I/O. Swift Data is not a
+    /// non-exportable key type; this is an internal trusted-code boundary.
+    /// Recheck the full canonical bytes, not only the X25519 public key.
+    static func withCandidateSecret(binding: Binding, expectedCandidatePublicKey: String,
+        readActivePublicKey: () throws -> String, readStage: () throws -> Data?,
+        derivePublicKey: (Data) throws -> String, verifyOwner: () throws -> Void,
+        use: (Data) throws -> Void) throws {
+        try verifyOwner()
+        guard let frozen = try readStage() else { throw StageError.missingWinner }
+        func stableRead() throws -> Data? {
+            guard let actual = try readStage() else { throw StageError.missingWinner }
+            guard actual == frozen else { throw StageError.candidateChanged }
+            return actual
+        }
+        _ = try recover(binding: binding, expectedCandidatePublicKey: expectedCandidatePublicKey,
+            readActivePublicKey: readActivePublicKey, readStage: stableRead, derivePublicKey: derivePublicKey)
+        let record = try JSONDecoder().decode(Record.self, from: frozen)
+        try verifyOwner()
+        _ = try stableRead()
+        guard try readActivePublicKey() == binding.activePublicKey else { throw StageError.activeChanged }
+        try use(record.candidatePrivateKey)
+        try verifyOwner()
+        _ = try recover(binding: binding, expectedCandidatePublicKey: expectedCandidatePublicKey,
+            readActivePublicKey: readActivePublicKey, readStage: stableRead, derivePublicKey: derivePublicKey)
+    }
+
     /// Compare complete canonical bytes, not merely derived public key:
     /// X25519 clamping can map distinct private bytes to the same key.
     /// Repeated reads detect observed drift, not atomicity; the caller
