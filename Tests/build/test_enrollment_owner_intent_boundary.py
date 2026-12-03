@@ -160,3 +160,24 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         for token in ("claim.matches(expected)", "verifyRecord(journal, evidence: evidence)", "journalDigest: Data(SHA256.hash(data: exactJournal))",
                       "== .baselineBoth", "guard result == .inserted", "try readDispatch() == stored"):
             self.assertIn(token, policy)
+
+    def test_native_callback_owner_retains_custody_before_inventory_and_never_publishes(self):
+        source = (ROOT / "Shared/SecretStore.swift").read_text()
+        factory = source.split("static func makeEnrollmentNativeWriteSession", 1)[1].split("static func reserveEnrollmentNativeDispatch(", 1)[0]
+        for token in ("acquireCredentialMutationLease()", "reserveEnrollmentNativeDispatchUnderLease(", "custody.journal.begin()",
+                      "custody.journal.finish(token)", "== .nativeCandidateOnly", "try verifyDispatch()"):
+            self.assertIn(token, factory)
+        self.assertLess(factory.index("reserveEnrollmentNativeDispatchUnderLease("), factory.index("custody.journal.begin()"))
+        self.assertNotIn("SharedProfileStore.save(", factory)
+        owner = (ROOT / "ios/AgentApp/VPN/EnrollmentNativeCallbackOwner.swift").read_text()
+        self.assertLess(owner.index("session = try makeSession()"), owner.index("self.io.loadAll"))
+        self.assertLess(owner.index("session.prepare("), owner.index("self.io.save("))
+        self.assertEqual(owner.count("self.io.loadAll"), 2)
+        for token in ("sequencer.isAwaitingNativeCompletion", "nativeSettledAfterTimeout:", "session.finish(native)",
+                      "NativeVPNManagerInventory.select", "io.status(manager) == .disconnected"):
+            self.assertIn(token, owner)
+        for token in ("io.commitProfile(", "io.start(", "SharedProfileStore.save("):
+            self.assertNotIn(token, owner)
+        for path in (ROOT / "ios").rglob("*.swift"):
+            if path.name != "EnrollmentNativeCallbackOwner.swift":
+                self.assertNotIn("EnrollmentNativeCallbackOwner(", path.read_text())

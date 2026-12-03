@@ -149,6 +149,83 @@ enum SharedKeychain {
         return data
     }
 
+    /// Retained by the native callback owner until terminal callback drain.
+    /// All calls are main-queue confined; the descriptor locks are nonblocking.
+    private final class NativeEnrollmentWriteCustody {
+        let handles: [CredentialLifetimeLease]
+        let journal: PreferenceWriteJournal
+        var attempted = false
+        var token: UUID?
+        var evidence: EnrollmentActivationIntentPolicy.HistoricalReservation?
+        init(handles: [CredentialLifetimeLease], journal: PreferenceWriteJournal) {
+            self.handles = handles
+            self.journal = journal
+        }
+    }
+
+    /// Acquire before requesting a fresh OS inventory, reserve and mark
+    /// before submission, and retain through terminal callback drain.
+    /// The trusted owner must supply current remote authorization independently.
+    /// No marker removal on failure or timeout. A verified native-only
+    /// readback clears just the generic pending-OS marker, not enrollment
+    /// evidence, dispatch, or activation safeguards.
+    static func makeEnrollmentNativeWriteSession(claim: VerifiedEnrollmentReceiptPolicy.Claim,
+        expected: MacEnrollmentAddressReceipt.Expected, generation: UUID, baselineDigest: String,
+        dispatchID: UUID, verifyOwner: @escaping () throws -> Void) throws -> EnrollmentNativeWriteSession {
+        guard Thread.isMainThread else { throw AgentConfigurationError.preferenceRecoveryRequired }
+        let journal = SharedPreferenceWriteJournal.current
+        let custody = NativeEnrollmentWriteCustody(handles: try acquireCredentialMutationLease(), journal: journal)
+        func checkOwner() throws {
+            guard Thread.isMainThread else { throw AgentConfigurationError.preferenceRecoveryRequired }
+            try verifyOwner()
+        }
+        func evidence() throws -> EnrollmentActivationIntentPolicy.HistoricalReservation {
+            try recoverActivationBaselineUnderLease(expected: expected, generation: generation, baselineDigest: baselineDigest)
+        }
+        func verifyDispatch() throws {
+            try EnrollmentNativeDispatchPolicy.verifyHistorical(expected: expected, dispatchID: dispatchID,
+                readEvidence: evidence, readJournal: { try readDeviceOnlyEnrollmentPin(enrollmentNativeJournalAccount) },
+                readDispatch: { try readDeviceOnlyEnrollmentPin(enrollmentNativeDispatchAccount) })
+        }
+        return EnrollmentNativeWriteSession(prepare: { native in
+            try checkOwner()
+            guard !custody.attempted, custody.journal.state == .clear else {
+                throw AgentConfigurationError.preferenceRecoveryRequired
+            }
+            custody.attempted = true
+            try reserveEnrollmentNativeDispatchUnderLease(claim: claim, expected: expected, generation: generation,
+                baselineDigest: baselineDigest, dispatchID: dispatchID, verifyOwner: checkOwner, readNative: { native })
+            let exact = try evidence()
+            try verifyDispatch()
+            guard EnrollmentNativeActivationJournalPolicy.observe(exact, profile: SharedProfileStore.load(),
+                native: native) == .baselineBoth else { throw AgentConfigurationError.nativeProfileMismatch }
+            try checkOwner()
+            let token = try custody.journal.begin()
+            custody.token = token
+            custody.evidence = exact
+            try verifyDispatch()
+            try checkOwner()
+            guard custody.journal.state == .pending(token) else { throw AgentConfigurationError.preferenceRecoveryRequired }
+            return exact.candidateDigest
+        }, finish: { native in
+            try checkOwner()
+            guard let token = custody.token, let exact = custody.evidence,
+                  custody.journal.state == .pending(token), try evidence() == exact else {
+                throw AgentConfigurationError.preferenceRecoveryRequired
+            }
+            try verifyDispatch()
+            guard EnrollmentNativeActivationJournalPolicy.observe(exact, profile: SharedProfileStore.load(),
+                native: native) == .nativeCandidateOnly else { throw AgentConfigurationError.nativeProfileMismatch }
+            try checkOwner()
+            try verifyDispatch()
+            guard try evidence() == exact,
+                  EnrollmentNativeActivationJournalPolicy.observe(exact, profile: SharedProfileStore.load(),
+                    native: native) == .nativeCandidateOnly else { throw AgentConfigurationError.nativeProfileMismatch }
+            try custody.journal.finish(token)
+            custody.token = nil
+        })
+    }
+
     /// Future live native transaction owner only. The independent owner
     /// callback must verify fresh remote authorization and unique disconnected
     /// OS inventory; the supplied snapshot is not proof by itself.
@@ -158,6 +235,14 @@ enum SharedKeychain {
         readNative: () throws -> NativePreferenceCommitSnapshot?) throws {
         let lease = try acquireCredentialMutationLease()
         defer { withExtendedLifetime(lease) {} }
+        try reserveEnrollmentNativeDispatchUnderLease(claim: claim, expected: expected, generation: generation,
+            baselineDigest: baselineDigest, dispatchID: dispatchID, verifyOwner: verifyOwner, readNative: readNative)
+    }
+
+    private static func reserveEnrollmentNativeDispatchUnderLease(claim: VerifiedEnrollmentReceiptPolicy.Claim,
+        expected: MacEnrollmentAddressReceipt.Expected, generation: UUID, baselineDigest: String,
+        dispatchID: UUID, verifyOwner: () throws -> Void,
+        readNative: () throws -> NativePreferenceCommitSnapshot?) throws {
         try EnrollmentNativeDispatchPolicy.reserve(claim: claim, expected: expected, dispatchID: dispatchID,
             verifyOwner: {
                 try Task.checkCancellation()
