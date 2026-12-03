@@ -50,6 +50,12 @@ final class VerifiedEnrollmentReceiptPolicyTests: XCTestCase {
                 independentlyExpectedDigest: digest, nativeMetadata: metadata)
             XCTAssertEqual(try plan.ipv4Address(profile: profile, activePublicKey: f.expected.clientPublicKey, nativeMetadata: metadata),
                 "10.8.0.\(slot)")
+            let proposed = try plan.proposedProfile(profile: profile, activePublicKey: f.expected.clientPublicKey, nativeMetadata: metadata)
+            XCTAssertEqual(proposed.enrollmentAddress?.slot, slot)
+            XCTAssertEqual(proposed.enrollmentAddress?.requestID, f.expected.requestID)
+            XCTAssertEqual(proposed.enrollmentAddress?.rosterEpoch, f.expected.rosterEpoch)
+            XCTAssertEqual(proposed.nativeBindingVersion, 4)
+            XCTAssertThrowsError(try plan.proposedProfile(profile: proposed, activePublicKey: f.expected.clientPublicKey, nativeMetadata: metadata))
             XCTAssertThrowsError(try plan.ipv4Address(profile: profile, activePublicKey: f.expected.serverPublicKey, nativeMetadata: metadata))
             XCTAssertThrowsError(try plan.ipv4Address(profile: profile, activePublicKey: f.expected.clientPublicKey, nativeMetadata: nil))
             XCTAssertThrowsError(try plan.ipv4Address(profile: profile, activePublicKey: f.expected.clientPublicKey,

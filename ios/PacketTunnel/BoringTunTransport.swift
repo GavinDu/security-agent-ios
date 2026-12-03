@@ -47,6 +47,9 @@ final class BoringTunTransport {
             self.armStartupDeadline(epoch: epoch)
             do {
                 let validated = try profile.validated()
+                guard validated.enrollmentAddress == nil else {
+                    throw AgentConfigurationError.preferenceRecoveryRequired
+                }
                 self.credentialLease = try CredentialShutdownBarrier(lease: SharedKeychain.acquireCredentialLifetimeLease())
                 try SharedKeychain.requireCredentialStartupClear()
                 // Enforce inside the extension, including already-persisted
@@ -206,6 +209,9 @@ final class BoringTunTransport {
     ) throws -> NEPacketTunnelNetworkSettings {
         // This builder is split-only. No dormant full-mode defaults or DNS
         // overrides can be reached by a future caller bypassing start().
+        guard profile.enrollmentAddress == nil else {
+            throw AgentConfigurationError.preferenceRecoveryRequired
+        }
         guard profile.routeMode == .split else {
             throw AgentConfigurationError.unverifiedFullTunnel
         }
