@@ -316,4 +316,36 @@ final class EnrollmentNativeCallbackOwnerTests: XCTestCase {
         wait(for: [done], timeout: 3)
         XCTAssertEqual(loads, 1)
     }
+    func testMonotonicExpiryWhileReadbackQueuedPreventsTerminalFinish() {
+        var io = NativeVPNOperations()
+        let baseline = manager()
+        let candidate = manager(version: 4, digest: "candidate")
+        var clock = ContinuousClock().now
+        var loads = 0
+        io.readStatus = { _ in .disconnected }
+        io.loadAll = { reply in
+            loads += 1
+            if loads == 1 { reply([baseline], nil) }
+            else {
+                reply([candidate], nil)
+                // The owner marshals the reply asynchronously to main.
+                clock = clock.advanced(by: .seconds(31))
+            }
+        }
+        io.save = { _, reply in reply(nil) }
+        let sequencer = ProfileSaveSequencer(scheduleDeadline: { _, _ in return {} })
+        let owner = EnrollmentNativeCallbackOwner(io: io, sequencer: sequencer, now: { clock })
+        let done = expectation(description: "expired queued readback")
+        owner.run(makeSession: {
+            .init(prepare: { _ in "candidate" }, verifyBeforeSubmit: { _ in },
+                  finish: { _ in XCTFail("expired readback must not retire marker") })
+        }, completed: { result in
+            if case .failure(let error) = result,
+               let transaction = error as? ProfileSaveSequencer.TransactionError,
+               case .timedOut = transaction {} else { XCTFail("expected deadline failure") }
+            done.fulfill()
+        })
+        wait(for: [done], timeout: 3)
+        XCTAssertEqual(loads, 2)
+    }
 }

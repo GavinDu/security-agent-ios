@@ -192,3 +192,6 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         self.assertIn("try self.requireWithinDeadline()", before_reload)
         finish = owner.split("}, commitPublicProfile:", 1)[1].split("try session.finish(native)", 1)[0]
         self.assertIn("try self.requireWithinDeadline()", finish)
+        source = (ROOT / "Shared/SecretStore.swift").read_text()
+        terminal = source.split("finish: { native in", 1)[1].split("custody.token = nil", 1)[0]
+        self.assertRegex(terminal, r"try checkOwner\(\)\s+try custody\.journal\.finish\(token\)")
