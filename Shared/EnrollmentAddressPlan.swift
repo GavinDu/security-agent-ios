@@ -15,6 +15,7 @@ struct EnrollmentAddressPlan {
     let reservation: MacPeerAddressReservation
     private let serverPublicKey: String
     private let priorProfileDigest: String
+    private let binding: EnrollmentAddressBinding
 
     private init(expected: MacEnrollmentAddressReceipt.Expected, digest: String) {
         requestID = expected.requestID
@@ -22,6 +23,9 @@ struct EnrollmentAddressPlan {
         reservation = .init(publicKey: expected.clientPublicKey, slot: expected.slot)
         serverPublicKey = expected.serverPublicKey
         priorProfileDigest = digest
+        binding = .init(serverPublicKey: expected.serverPublicKey, clientPublicKey: expected.clientPublicKey,
+            requestID: expected.requestID, transactionID: expected.transactionID,
+            rosterEpoch: expected.rosterEpoch, revision: expected.revision, slot: expected.slot)
     }
 
     /// Legacy no-PSK split only. Independent expected context and exact
@@ -38,7 +42,7 @@ struct EnrollmentAddressPlan {
         guard (2...254).contains(Int(expected.slot)) else { throw Failure.invalidReservation }
         guard activePublicKey == expected.clientPublicKey else { throw Failure.wrongIdentity }
         guard profile.publicKey == expected.serverPublicKey, profile.routeMode == .split,
-              !profile.onDemand, profile.requiredPSK == nil else { throw Failure.invalidProfile }
+              !profile.onDemand, profile.requiredPSK == nil, profile.enrollmentAddress == nil else { throw Failure.invalidProfile }
         let digest = try profile.publicProfileDigest()
         guard digest == independentlyExpectedDigest,
               NativeProfileBindingPolicy.allowsStart(metadata: nativeMetadata,
@@ -47,13 +51,23 @@ struct EnrollmentAddressPlan {
         return Self(expected: expected, digest: digest)
     }
 
+    /// Build an in-memory V4 proposal only. No Keychain or preference
+    /// write; ordinary persistence and native startup reject this version.
+    func proposedProfile(profile: ServerProfile, activePublicKey: String,
+                         nativeMetadata: [String: Any]?) throws -> ServerProfile {
+        _ = try ipv4Address(profile: profile, activePublicKey: activePublicKey, nativeMetadata: nativeMetadata)
+        var candidate = profile
+        candidate.enrollmentAddress = binding
+        return try candidate.validated()
+    }
+
     /// Revalidate the exact profile and current derived public key before
     /// constructing native settings. No arbitrary address string or CIDR.
     func ipv4Address(profile: ServerProfile, activePublicKey: String,
                      nativeMetadata: [String: Any]?) throws -> String {
         guard activePublicKey == reservation.publicKey else { throw Failure.wrongIdentity }
         guard profile.publicKey == serverPublicKey, profile.routeMode == .split,
-              !profile.onDemand, profile.requiredPSK == nil else { throw Failure.invalidProfile }
+              !profile.onDemand, profile.requiredPSK == nil, profile.enrollmentAddress == nil else { throw Failure.invalidProfile }
         guard try profile.publicProfileDigest() == priorProfileDigest,
               NativeProfileBindingPolicy.allowsStart(metadata: nativeMetadata,
                 profileDigest: priorProfileDigest, expectedVersion: NativeProfileBindingPolicy.requiredVersion)
