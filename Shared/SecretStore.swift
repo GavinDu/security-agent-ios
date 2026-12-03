@@ -148,8 +148,6 @@ enum SharedKeychain {
         return data
     }
 
-    /// Trusted transaction owner only; the native snapshot callback must
-    /// be synchronous, freshly verified and fenced. No native write here.
     /// Capture the exact historical V2 baseline before the journal writer.
     /// No profile bytes are taken from a native candidate or remote reply.
     static func reserveEnrollmentActivationBaseline(expected: MacEnrollmentAddressReceipt.Expected,
@@ -192,6 +190,8 @@ enum SharedKeychain {
             })
     }
 
+    /// Trusted transaction owner only; the native snapshot callback must
+    /// be synchronous, freshly verified and fenced. No native write here.
     static func reserveEnrollmentActivationIntent(claim: VerifiedEnrollmentReceiptPolicy.Claim,
         expected: MacEnrollmentAddressReceipt.Expected, daemonGeneration: UUID, baselineDigest: String,
         readNative: () throws -> [String: Any]?) throws {
