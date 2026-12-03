@@ -84,3 +84,21 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
             self.assertIn(token, transport)
         self.assertNotIn("NWConnection(host:", transport)
         self.assertNotIn("SecItem", transport)
+
+    def test_activation_reservation_blocks_ordinary_start_and_is_not_activation(self):
+        source = (ROOT / "Shared/SecretStore.swift").read_text()
+        reserve = source.split("static func reserveEnrollmentActivationIntent", 1)[1].split("static func recoverEnrollmentActivationIntent", 1)[0]
+        for token in ("acquireCredentialMutationLease()", "EnrollmentActivationIntentPolicy.reserve(", "SecItemAdd(",
+                      "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly", "kSecAttrSynchronizable as String] = false"):
+            self.assertIn(token, reserve)
+        recovery = source.split("static func recoverEnrollmentActivationIntent", 1)[1].split("static func persistEnrollmentOwnerIntent", 1)[0]
+        self.assertIn("HistoricalReservation", recovery)
+        self.assertNotIn("SecItemAdd(", recovery)
+        gate = source.split("static func requireCredentialStartupClear", 1)[1].split("private static func pskStageExists", 1)[0]
+        self.assertIn("rotationRecordExists(enrollmentActivationAccount)", gate)
+        for path in (ROOT / "ios").rglob("*.swift"):
+            self.assertNotIn("reserveEnrollmentActivationIntent(", path.read_text())
+        policy = (ROOT / "Shared/EnrollmentActivationIntentPolicy.swift").read_text()
+        for token in ("claim.matches(expected)", "EnrollmentOwnerIntentPolicy.recoverClaim(", "recovered.intent.daemonGeneration == generation",
+                      "candidate.publicProfileDigest()", "try readReservation() == stored"):
+            self.assertIn(token, policy)
