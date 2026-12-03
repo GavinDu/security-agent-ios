@@ -91,7 +91,11 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         for token in ("acquireCredentialMutationLease()", "EnrollmentActivationIntentPolicy.reserve(", "SecItemAdd(",
                       "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly", "kSecAttrSynchronizable as String] = false"):
             self.assertIn(token, reserve)
-        recovery = source.split("static func recoverEnrollmentActivationIntent", 1)[1].split("static func persistEnrollmentOwnerIntent", 1)[0]
+        recovery = source.split("static func recoverEnrollmentActivationIntent", 1)[1].split("private static func historicalActivationEvidence", 1)[0]
+        historical = source.split("private static func historicalActivationEvidence", 1)[1].split("static func reserveEnrollmentNativeActivationJournal", 1)[0]
+        for body in (recovery, historical):
+            for token in ("SecItemAdd(", "SecItemUpdate(", "SecItemDelete(", "SharedProfileStore.save("):
+                self.assertNotIn(token, body)
         self.assertIn("HistoricalReservation", recovery)
         self.assertNotIn("SecItemAdd(", recovery)
         gate = source.split("static func requireCredentialStartupClear", 1)[1].split("private static func pskStageExists", 1)[0]
@@ -101,4 +105,22 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         policy = (ROOT / "Shared/EnrollmentActivationIntentPolicy.swift").read_text()
         for token in ("claim.matches(expected)", "EnrollmentOwnerIntentPolicy.recoverClaim(", "recovered.intent.daemonGeneration == generation",
                       "candidate.publicProfileDigest()", "try readReservation() == stored"):
+            self.assertIn(token, policy)
+
+    def test_native_activation_journal_is_observation_only_and_blocks_orphans(self):
+        source = (ROOT / "Shared/SecretStore.swift").read_text()
+        reserve = source.split("static func reserveEnrollmentNativeActivationJournal", 1)[1].split("static func recoverEnrollmentNativeActivationJournal", 1)[0]
+        self.assertIn("acquireCredentialMutationLease()", reserve)
+        self.assertIn("SecItemAdd(", reserve)
+        self.assertIn("kSecAttrSynchronizable as String] = false", reserve)
+        recovery = source.split("static func recoverEnrollmentNativeActivationJournal", 1)[1].split("static func persistEnrollmentOwnerIntent", 1)[0]
+        for token in ("SecItemAdd(", "SecItemDelete(", "SecItemUpdate(", "SharedProfileStore.save("):
+            self.assertNotIn(token, recovery)
+        gate = source.split("static func requireCredentialStartupClear", 1)[1].split("private static func pskStageExists", 1)[0]
+        self.assertIn("rotationRecordExists(enrollmentNativeJournalAccount)", gate)
+        for path in (ROOT / "ios").rglob("*.swift"):
+            self.assertNotIn("reserveEnrollmentNativeActivationJournal(", path.read_text())
+        policy = (ROOT / "Shared/EnrollmentNativeActivationJournalPolicy.swift").read_text()
+        for token in ("activationIntentDigest: reservation.recordDigest", ".nativeCandidateOnly", ".candidateBoth", ".inconsistent",
+                      "try readJournal() == stored", "try readEvidence() == evidence"):
             self.assertIn(token, policy)
