@@ -305,7 +305,58 @@ final class EnrollmentOwnerIntentPolicyTests: XCTestCase {
         XCTAssertThrowsError(try startJournal()) { XCTAssertEqual($0 as? J.Failure, .notBaseline) }
         XCTAssertNil(journal)
         journal = before
+        observed = native(2, digest)
+
+        typealias D = EnrollmentNativeDispatchPolicy
+        let dispatchID = UUID()
+        var dispatch: Data?
+        var ownerValid = true
+        func verifyOwner() throws {
+            if !ownerValid { throw Interrupted.write }
+        }
+        func reserveDispatch(id: UUID, interrupted: Bool = false) throws {
+            try D.reserve(claim: claim, expected: expected, dispatchID: id,
+                verifyOwner: verifyOwner, readEvidence: capturedEvidence, readJournal: { journal },
+                readProfile: { shared }, readNative: { observed }, readDispatch: { dispatch },
+                insertIfAbsent: {
+                    dispatch = $0
+                    if interrupted { throw Interrupted.write }
+                    return .inserted
+                })
+        }
+        func verifyDispatch(id: UUID) throws {
+            try D.verifyHistorical(expected: expected, dispatchID: id, readEvidence: capturedEvidence,
+                readJournal: { journal }, readDispatch: { dispatch })
+        }
+        XCTAssertThrowsError(try verifyDispatch(id: dispatchID))
+        ownerValid = false
+        XCTAssertThrowsError(try reserveDispatch(id: dispatchID))
+        XCTAssertNil(dispatch)
+        ownerValid = true
         observed = native(4, historical.candidateDigest)
+        XCTAssertThrowsError(try reserveDispatch(id: dispatchID))
+        XCTAssertNil(dispatch)
+        observed = native(2, digest)
+        XCTAssertThrowsError(try reserveDispatch(id: dispatchID, interrupted: true))
+        XCTAssertThrowsError(try reserveDispatch(id: dispatchID)) {
+            XCTAssertEqual($0 as? D.Failure, .alreadyReserved)
+        }
+        XCTAssertThrowsError(try reserveDispatch(id: UUID())) {
+            XCTAssertEqual($0 as? D.Failure, .conflictingDispatch)
+        }
+        try verifyDispatch(id: dispatchID)
+        XCTAssertThrowsError(try verifyDispatch(id: UUID()))
+        let exactDispatch = dispatch
+        dispatch = Data([0])
+        XCTAssertThrowsError(try verifyDispatch(id: dispatchID))
+        dispatch = exactDispatch
+        let savedJournal = journal
+        journal = nil
+        XCTAssertThrowsError(try verifyDispatch(id: dispatchID))
+        journal = savedJournal
+        observed = native(4, historical.candidateDigest)
+        try verifyDispatch(id: dispatchID) // reservation only, not callback proof
+
         XCTAssertEqual(try inspect(), .nativeCandidateOnly)
         shared = candidate
         XCTAssertEqual(try inspect(), .candidateBoth)

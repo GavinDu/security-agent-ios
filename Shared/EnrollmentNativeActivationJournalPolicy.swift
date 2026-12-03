@@ -33,6 +33,15 @@ enum EnrollmentNativeActivationJournalPolicy {
         return bytes
     }
 
+    /// Validate exact immutable journal bytes against independently reconstructed
+    /// evidence. Does not authorize a native write or imply current state.
+    static func verifyRecord(_ record: Data?, evidence: Reservation) throws -> Data {
+        guard let record else { throw Failure.missingJournal }
+        guard (1...4096).contains(record.count), try canonical(evidence) == record
+            else { throw Failure.conflictingJournal }
+        return record
+    }
+
     /// Classify exact freshly loaded stores, not callbacks or optimistic
     /// in-memory manager fields. V4 readback is deliberately distinct
     /// from NativeProfileBindingPolicy.allowsStart (which still denies V4).
