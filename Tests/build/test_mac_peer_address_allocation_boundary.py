@@ -86,6 +86,7 @@ class MacPeerAllocationBoundaryTests(unittest.TestCase):
         self.assertIn("case let .enroll(requestID, expected, clientPublicKey) = lease.intent", POLICY)
         self.assertNotIn("MacEnrollmentAddressReceipt", MAC)
         owner_path = ROOT / "ios/AgentApp/VPN/EnrollmentNativeCallbackOwner.swift"
+        public_owner_path = ROOT / "ios/AgentApp/VPN/EnrollmentPublicCallbackOwner.swift"
         for path in (ROOT / "ios").rglob("*.swift"):
             source = path.read_text()
             if path == owner_path:
@@ -98,9 +99,21 @@ class MacPeerAllocationBoundaryTests(unittest.TestCase):
                 for token in ("VerifiedEnrollmentReceiptPolicy.verify(", "VerifiedEnrollmentReceiptPolicy.claim(",
                               "io.commitProfile(", "io.start(", "SharedProfileStore.save(", "startVPNTunnel("):
                     self.assertNotIn(token, source)
+            elif path == public_owner_path:
+                # Public continuation accepts only expected context, never a raw
+                # receipt or standalone authorization. Native save is prohibited.
+                self.assertEqual(source.count("MacEnrollmentAddressReceipt.Expected"), 1)
+                self.assertIn("SharedKeychain.makeEnrollmentPublicCommitSession(expected:", source)
+                source = source.replace("MacEnrollmentAddressReceipt.Expected", "")
+                for token in ("VerifiedEnrollmentReceiptPolicy.verify(", "VerifiedEnrollmentReceiptPolicy.claim(",
+                              "makeEnrollmentNativeWriteSession(", "io.save(", "io.commitProfile(", "io.start(",
+                              "SharedProfileStore.save", "startVPNTunnel("):
+                    self.assertNotIn(token, source)
             else:
                 self.assertNotIn("makeEnrollmentNativeWriteSession(", source)
+                self.assertNotIn("makeEnrollmentPublicCommitSession(", source)
                 self.assertNotIn("EnrollmentNativeCallbackOwner(", source)
+                self.assertNotIn("EnrollmentPublicCallbackOwner(", source)
             self.assertNotIn("MacEnrollmentAddressReceipt", source)
         self.assertIn("Committed enrollment public receipt and exact request context passed", SWIFT)
         self.assertIn("testEnrollmentRecoveryNeverIssuesReceiptWithoutOriginalRequestBinding", NATIVE)
