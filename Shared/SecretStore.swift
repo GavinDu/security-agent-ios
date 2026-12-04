@@ -20,6 +20,7 @@ enum SharedKeychain {
     private static let enrollmentNativeJournalAccount = "wireguard.enrollment.native-activation-journal.v1"
     private static let enrollmentBaselineAccount = "wireguard.enrollment.activation-baseline.v1"
     private static let enrollmentNativeDispatchAccount = "wireguard.enrollment.native-dispatch.v1"
+    private static let enrollmentPublicCommitAccount = "wireguard.enrollment.public-commit.v1"
 
     enum KeychainError: LocalizedError {
         case missingAccessGroup
@@ -149,6 +150,46 @@ enum SharedKeychain {
         return data
     }
 
+    /// Trusted future owner only. Reserve public commitment under both leases
+    /// after exact native candidate readback and a clear generic OS journal.
+    /// No profile write, marker retirement, activation or retry authority.
+    static func reserveEnrollmentPublicCommit(expected: MacEnrollmentAddressReceipt.Expected,
+        generation: UUID, baselineDigest: String, dispatchID: UUID, commitID: UUID,
+        verifyOwner: () throws -> Void, readNative: () throws -> NativePreferenceCommitSnapshot?) throws {
+        guard Thread.isMainThread else { throw AgentConfigurationError.preferenceRecoveryRequired }
+        let lease = try acquireCredentialMutationLease()
+        defer { withExtendedLifetime(lease) {} }
+        try EnrollmentPublicCommitReservationPolicy.reserve(expected: expected, dispatchID: dispatchID,
+            commitID: commitID, verifyOwner: {
+                try Task.checkCancellation()
+                guard SharedPreferenceWriteJournal.current.state == .clear else {
+                    throw AgentConfigurationError.preferenceRecoveryRequired
+                }
+                try verifyOwner()
+                try Task.checkCancellation()
+                guard SharedPreferenceWriteJournal.current.state == .clear else {
+                    throw AgentConfigurationError.preferenceRecoveryRequired
+                }
+            }, readEvidence: {
+                try recoverActivationBaselineUnderLease(expected: expected, generation: generation,
+                    baselineDigest: baselineDigest)
+            }, readJournal: { try readDeviceOnlyEnrollmentPin(enrollmentNativeJournalAccount) },
+            readDispatch: { try readDeviceOnlyEnrollmentPin(enrollmentNativeDispatchAccount) },
+            readProfile: { SharedProfileStore.load() }, readNative: readNative,
+            readRecord: { try readDeviceOnlyEnrollmentPin(enrollmentPublicCommitAccount) },
+            insertIfAbsent: { bytes in
+                var q = try query(enrollmentPublicCommitAccount)
+                q[kSecValueData as String] = bytes
+                q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+                q[kSecAttrSynchronizable as String] = false
+                switch SecItemAdd(q as CFDictionary, nil) {
+                case errSecSuccess: return .inserted
+                case errSecDuplicateItem: return .alreadyExists
+                case let status: throw KeychainError.osStatus(status)
+                }
+            })
+    }
+
     /// Retained by the native callback owner until terminal callback drain.
     /// All calls are main-queue confined; the descriptor locks are nonblocking.
     private final class NativeEnrollmentWriteCustody {
@@ -259,6 +300,9 @@ enum SharedKeychain {
         expected: MacEnrollmentAddressReceipt.Expected, generation: UUID, baselineDigest: String,
         dispatchID: UUID, verifyOwner: () throws -> Void,
         readNative: () throws -> NativePreferenceCommitSnapshot?) throws {
+        guard try !rotationRecordExists(enrollmentPublicCommitAccount) else {
+            throw AgentConfigurationError.preferenceRecoveryRequired
+        }
         try EnrollmentNativeDispatchPolicy.reserve(claim: claim, expected: expected, dispatchID: dispatchID,
             verifyOwner: {
                 try Task.checkCancellation()
@@ -304,7 +348,7 @@ enum SharedKeychain {
         let lease = try acquireCredentialMutationLease()
         defer { withExtendedLifetime(lease) {} }
         guard try !rotationRecordExists(enrollmentNativeJournalAccount),
-              try !rotationRecordExists(enrollmentNativeDispatchAccount) else {
+              try !rotationRecordExists(enrollmentNativeDispatchAccount), try !rotationRecordExists(enrollmentPublicCommitAccount) else {
             throw AgentConfigurationError.preferenceRecoveryRequired
         }
         try EnrollmentActivationBaselinePolicy.reserve(verifyOwner: {
@@ -346,7 +390,7 @@ enum SharedKeychain {
         readNative: () throws -> [String: Any]?) throws {
         let lease = try acquireCredentialMutationLease()
         defer { withExtendedLifetime(lease) {} }
-        guard try !rotationRecordExists(enrollmentNativeJournalAccount), try !rotationRecordExists(enrollmentBaselineAccount), try !rotationRecordExists(enrollmentNativeDispatchAccount) else {
+        guard try !rotationRecordExists(enrollmentNativeJournalAccount), try !rotationRecordExists(enrollmentBaselineAccount), try !rotationRecordExists(enrollmentNativeDispatchAccount), try !rotationRecordExists(enrollmentPublicCommitAccount) else {
             throw AgentConfigurationError.preferenceRecoveryRequired
         }
         let suffix = expected.requestID.uuidString.lowercased()
@@ -413,7 +457,7 @@ enum SharedKeychain {
         verifyOwner: () throws -> Void, readNative: () throws -> NativePreferenceCommitSnapshot?) throws {
         let lease = try acquireCredentialMutationLease()
         defer { withExtendedLifetime(lease) {} }
-        guard try !rotationRecordExists(enrollmentNativeDispatchAccount) else {
+        guard try !rotationRecordExists(enrollmentNativeDispatchAccount), try !rotationRecordExists(enrollmentPublicCommitAccount) else {
             throw AgentConfigurationError.preferenceRecoveryRequired
         }
         try EnrollmentNativeActivationJournalPolicy.reserve(verifyOwner: {
@@ -531,7 +575,7 @@ enum SharedKeychain {
                 .publicKey.rawRepresentation.base64EncodedString()
             guard active == confirmed.clientPublicKey,
                   let profile = SharedProfileStore.load(),
-                  profile.publicKey == confirmed.serverPublicKey, profile.requiredPSK == nil, profile.enrollmentAddress == nil, try !rotationRecordExists(enrollmentActivationAccount), try !rotationRecordExists(enrollmentNativeJournalAccount), try !rotationRecordExists(enrollmentBaselineAccount), try !rotationRecordExists(enrollmentNativeDispatchAccount),
+                  profile.publicKey == confirmed.serverPublicKey, profile.requiredPSK == nil, profile.enrollmentAddress == nil, try !rotationRecordExists(enrollmentActivationAccount), try !rotationRecordExists(enrollmentNativeJournalAccount), try !rotationRecordExists(enrollmentBaselineAccount), try !rotationRecordExists(enrollmentNativeDispatchAccount), try !rotationRecordExists(enrollmentPublicCommitAccount),
                   try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
                   try read(pskStageAccount) == nil, try !rotationRecordExists(pskInstallationEvidenceAccount), try !rotationRecordExists(pskInstallationIntentAccount), try read(rotationStageAccount) == nil,
                   try read(rotationIntentAccount) == nil, try !rotationRecordExists(rotationDispatchAccount), try !rotationRecordExists(rotationOutcomeAccount)
@@ -586,7 +630,7 @@ enum SharedKeychain {
     /// Read-only local precondition for future authenticated enrollment.
     /// Never generate an identity, migrate a pin, or write preferences here.
     private static func freshnessPin(server: String, client: String) throws -> Data {
-        guard try !rotationRecordExists(enrollmentActivationAccount), try !rotationRecordExists(enrollmentNativeJournalAccount), try !rotationRecordExists(enrollmentBaselineAccount), try !rotationRecordExists(enrollmentNativeDispatchAccount) else {
+        guard try !rotationRecordExists(enrollmentActivationAccount), try !rotationRecordExists(enrollmentNativeJournalAccount), try !rotationRecordExists(enrollmentBaselineAccount), try !rotationRecordExists(enrollmentNativeDispatchAccount), try !rotationRecordExists(enrollmentPublicCommitAccount) else {
             throw AgentConfigurationError.preferenceRecoveryRequired
         }
         return try activationBaselinePin(server: server, client: client)
@@ -714,7 +758,7 @@ enum SharedKeychain {
                 .publicKey.rawRepresentation.base64EncodedString()
             guard active == verified.clientPublicKey,
                   let profile = SharedProfileStore.load(),
-                  profile.publicKey == verified.serverPublicKey, profile.requiredPSK == nil, profile.enrollmentAddress == nil, try !rotationRecordExists(enrollmentActivationAccount), try !rotationRecordExists(enrollmentNativeJournalAccount), try !rotationRecordExists(enrollmentBaselineAccount), try !rotationRecordExists(enrollmentNativeDispatchAccount),
+                  profile.publicKey == verified.serverPublicKey, profile.requiredPSK == nil, profile.enrollmentAddress == nil, try !rotationRecordExists(enrollmentActivationAccount), try !rotationRecordExists(enrollmentNativeJournalAccount), try !rotationRecordExists(enrollmentBaselineAccount), try !rotationRecordExists(enrollmentNativeDispatchAccount), try !rotationRecordExists(enrollmentPublicCommitAccount),
                   try existingEnrollmentSigningPin(server: verified.serverPublicKey,
                     client: verified.clientPublicKey) == verified.signingPublicKey,
                   try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
@@ -796,7 +840,7 @@ enum SharedKeychain {
     /// Presence of either unresolved credential transaction blocks startup.
     /// This is not atomic with other processes and does not quiesce sessions.
     static func requireCredentialStartupClear() throws {
-        guard try !rotationRecordExists(enrollmentActivationAccount), try !rotationRecordExists(enrollmentNativeJournalAccount), try !rotationRecordExists(enrollmentBaselineAccount), try !rotationRecordExists(enrollmentNativeDispatchAccount) else {
+        guard try !rotationRecordExists(enrollmentActivationAccount), try !rotationRecordExists(enrollmentNativeJournalAccount), try !rotationRecordExists(enrollmentBaselineAccount), try !rotationRecordExists(enrollmentNativeDispatchAccount), try !rotationRecordExists(enrollmentPublicCommitAccount) else {
             throw AgentConfigurationError.preferenceRecoveryRequired
         }
         do {
@@ -914,7 +958,7 @@ enum SharedKeychain {
             .publicKey.rawRepresentation.base64EncodedString()
         guard active == requirement.clientPublicKey,
               let profile = SharedProfileStore.load(),
-              profile.publicKey == serverPublicKey, profile.requiredPSK == nil, profile.enrollmentAddress == nil, try !rotationRecordExists(enrollmentActivationAccount), try !rotationRecordExists(enrollmentNativeJournalAccount), try !rotationRecordExists(enrollmentBaselineAccount), try !rotationRecordExists(enrollmentNativeDispatchAccount),
+              profile.publicKey == serverPublicKey, profile.requiredPSK == nil, profile.enrollmentAddress == nil, try !rotationRecordExists(enrollmentActivationAccount), try !rotationRecordExists(enrollmentNativeJournalAccount), try !rotationRecordExists(enrollmentBaselineAccount), try !rotationRecordExists(enrollmentNativeDispatchAccount), try !rotationRecordExists(enrollmentPublicCommitAccount),
               try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
               try read(rotationStageAccount) == nil,
               try read(rotationIntentAccount) == nil, try !rotationRecordExists(rotationDispatchAccount), try !rotationRecordExists(rotationOutcomeAccount) else { throw KeychainError.invalidSecret }
@@ -1002,7 +1046,7 @@ enum SharedKeychain {
     /// a coordinated authenticated protocol, not this unprotected stage.
     private static func rotationActivePublicKey(binding: IdentityRotationStagePolicy.Binding) throws -> String {
         guard let profile = SharedProfileStore.load(),
-              profile.publicKey == binding.serverPublicKey, profile.requiredPSK == nil, profile.enrollmentAddress == nil, try !rotationRecordExists(enrollmentActivationAccount), try !rotationRecordExists(enrollmentNativeJournalAccount), try !rotationRecordExists(enrollmentBaselineAccount), try !rotationRecordExists(enrollmentNativeDispatchAccount),
+              profile.publicKey == binding.serverPublicKey, profile.requiredPSK == nil, profile.enrollmentAddress == nil, try !rotationRecordExists(enrollmentActivationAccount), try !rotationRecordExists(enrollmentNativeJournalAccount), try !rotationRecordExists(enrollmentBaselineAccount), try !rotationRecordExists(enrollmentNativeDispatchAccount), try !rotationRecordExists(enrollmentPublicCommitAccount),
               try read(pskAccount) == nil, try read(boundPSKAccount) == nil,
               try read(pskStageAccount) == nil, try !rotationRecordExists(pskInstallationEvidenceAccount), try !rotationRecordExists(pskInstallationIntentAccount) else { throw KeychainError.invalidSecret }
         return try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: existingIdentity())
