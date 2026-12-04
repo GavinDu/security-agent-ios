@@ -222,7 +222,9 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
                       "SharedProfileStore.saveEnrollmentCandidate(", "SecItemAdd("):
             self.assertIn(token, writer)
         self.assertLess(writer.index("acquireCredentialMutationLease()"), writer.index("return EnrollmentPublicCommitSession"))
-        self.assertLess(writer.index("handles = nil"), writer.index("try EnrollmentPublicCommitReservationPolicy.commit("))
+        self.assertLess(writer.index("attempted = true"), writer.index("try EnrollmentPublicCommitReservationPolicy.commit("))
+        self.assertIn("if !published { handles = nil }", writer)
+        self.assertIn("EnrollmentPublicCommitReservationPolicy.recover(", writer)
         for token in ("SecItemDelete(", "SecItemUpdate(", "startVPNTunnel("):
             self.assertNotIn(token, writer)
         store = (ROOT / "Shared/AgentConfig.swift").read_text()
@@ -234,8 +236,9 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         self.assertIn("SharedProfileReadbackPolicy.accepts(", actual)
         self.assertIn("load() == validated", actual)
         for path in (ROOT / "ios").rglob("*.swift"):
-            for token in ("makeEnrollmentPublicCommitSession(", "saveEnrollmentCandidate("):
-                self.assertNotIn(token, path.read_text())
+            self.assertNotIn("saveEnrollmentCandidate(", path.read_text())
+            if path.name != "EnrollmentPublicCallbackOwner.swift":
+                self.assertNotIn("makeEnrollmentPublicCommitSession(", path.read_text())
 
     def test_public_commit_recovery_is_read_only_and_independently_scoped(self):
         source = (ROOT / "Shared/SecretStore.swift").read_text()
@@ -253,3 +256,17 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
             self.assertIn(token, recovery)
         for token in ("insertIfAbsent", "WriteAuthorization(", "reserveAndMaybeWrite"):
             self.assertNotIn(token, recovery)
+
+    def test_public_callback_owner_uses_independent_native_inventory_and_no_activation(self):
+        owner = (ROOT / "ios/AgentApp/VPN/EnrollmentPublicCallbackOwner.swift").read_text()
+        self.assertLess(owner.index("session = try makeSession()"), owner.index("requestInventory("))
+        self.assertIn("try session.commit", owner)
+        self.assertIn("try session.finish", owner)
+        self.assertIn("NativeVPNManagerInventory.select", owner)
+        self.assertIn("io.status(manager) == .disconnected", owner)
+        self.assertIn("now() < deadline", owner)
+        for token in ("io.save(", "io.start(", "io.commitProfile(", "SecItemDelete(", "SharedProfileStore.save"):
+            self.assertNotIn(token, owner)
+        for path in (ROOT / "ios").rglob("*.swift"):
+            if path.name != "EnrollmentPublicCallbackOwner.swift":
+                self.assertNotIn("EnrollmentPublicCallbackOwner(", path.read_text())
