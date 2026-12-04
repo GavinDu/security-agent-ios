@@ -363,13 +363,14 @@ final class EnrollmentOwnerIntentPolicyTests: XCTestCase {
         var publicCommit: Data?
         var commitWrites = 0
         func reservePublic(id: UUID, dispatchIDToUse: UUID,
-                           interrupted: Bool = false) throws {
+                           interrupted: Bool = false, driftAfterInsert: Bool = false) throws {
             try C.reserve(expected: expected, dispatchID: dispatchIDToUse, commitID: id,
                 verifyOwner: verifyOwner, readEvidence: capturedEvidence, readJournal: { journal },
                 readDispatch: { dispatch },
                 readProfile: { shared }, readNative: { observed }, readRecord: { publicCommit },
                 insertIfAbsent: {
                     publicCommit = $0; commitWrites += 1
+                    if driftAfterInsert { observed = native(2, digest) }
                     if interrupted { throw Interrupted.write }
                     return .inserted
                 })
@@ -396,9 +397,17 @@ final class EnrollmentOwnerIntentPolicyTests: XCTestCase {
             XCTAssertEqual($0 as? C.Failure, .conflictingReservation)
         }
         XCTAssertEqual(commitWrites, 1)
+        publicCommit = nil // independent interrupted native readback attempt
+        XCTAssertThrowsError(try reservePublic(id: commitID, dispatchIDToUse: dispatchID, driftAfterInsert: true)) {
+            XCTAssertEqual($0 as? C.Failure, .notNativeCandidateOnly)
+        }
+        XCTAssertNotNil(publicCommit)
+        observed = native(4, historical.candidateDigest)
+        XCTAssertThrowsError(try reservePublic(id: commitID, dispatchIDToUse: dispatchID))
+        XCTAssertEqual(commitWrites, 2)
         publicCommit = nil // independent clean attempt
         try reservePublic(id: commitID, dispatchIDToUse: dispatchID)
-        XCTAssertEqual(commitWrites, 2)
+        XCTAssertEqual(commitWrites, 3)
         XCTAssertEqual(shared, profile)
         shared = candidate
         XCTAssertEqual(try inspect(), .candidateBoth)

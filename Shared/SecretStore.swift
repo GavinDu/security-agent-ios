@@ -156,6 +156,7 @@ enum SharedKeychain {
     static func reserveEnrollmentPublicCommit(expected: MacEnrollmentAddressReceipt.Expected,
         generation: UUID, baselineDigest: String, dispatchID: UUID, commitID: UUID,
         verifyOwner: () throws -> Void, readNative: () throws -> NativePreferenceCommitSnapshot?) throws {
+        guard Thread.isMainThread else { throw AgentConfigurationError.preferenceRecoveryRequired }
         let lease = try acquireCredentialMutationLease()
         defer { withExtendedLifetime(lease) {} }
         try EnrollmentPublicCommitReservationPolicy.reserve(expected: expected, dispatchID: dispatchID,
@@ -165,6 +166,10 @@ enum SharedKeychain {
                     throw AgentConfigurationError.preferenceRecoveryRequired
                 }
                 try verifyOwner()
+                try Task.checkCancellation()
+                guard SharedPreferenceWriteJournal.current.state == .clear else {
+                    throw AgentConfigurationError.preferenceRecoveryRequired
+                }
             }, readEvidence: {
                 try recoverActivationBaselineUnderLease(expected: expected, generation: generation,
                     baselineDigest: baselineDigest)
