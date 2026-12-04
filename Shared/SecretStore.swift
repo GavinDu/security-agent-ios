@@ -150,6 +150,96 @@ enum SharedKeychain {
         return data
     }
 
+    /// Prepare the three fresh write-ahead records while the native callback
+    /// owner retains both local leases. Never call independently or resume a
+    /// partial preparation. The snapshot supplier is checked by that owner.
+    private static func prepareFreshEnrollmentUnderLease(claim: VerifiedEnrollmentReceiptPolicy.Claim,
+        expected: MacEnrollmentAddressReceipt.Expected, generation: UUID, baselineDigest: String,
+        verifyOwner: () throws -> Void, readNative: () throws -> NativePreferenceCommitSnapshot?) throws {
+        guard claim.matches(expected) else { throw EnrollmentActivationIntentPolicy.Failure.wrongContext }
+        let suffix = expected.requestID.uuidString.lowercased()
+        func check() throws {
+            try Task.checkCancellation()
+            guard SharedPreferenceWriteJournal.current.state == .clear else {
+                throw AgentConfigurationError.preferenceRecoveryRequired
+            }
+            try verifyOwner()
+            try Task.checkCancellation()
+            guard SharedPreferenceWriteJournal.current.state == .clear else {
+                throw AgentConfigurationError.preferenceRecoveryRequired
+            }
+        }
+        func profile() throws -> ServerProfile {
+            guard let current = SharedProfileStore.load(),
+                  current.publicKey == expected.serverPublicKey,
+                  current.nativeBindingVersion == 2, current.routeMode == .split,
+                  !current.onDemand, current.requiredPSK == nil, current.enrollmentAddress == nil,
+                  try current.publicProfileDigest() == baselineDigest,
+                  let native = try readNative(),
+                  native.providerBundleIdentifier == AgentConstants.tunnelBundleID,
+                  native.serverAddress == current.endpoint, native.isEnabled,
+                  !native.isOnDemandEnabled, native.onDemandRuleCount == 0,
+                  NativeProfileBindingPolicy.allowsStart(metadata: native.metadata, profileDigest: baselineDigest)
+            else { throw AgentConfigurationError.nativeProfileMismatch }
+            return current
+        }
+        func insert(_ account: String, _ bytes: Data) throws -> ImmutableIdentityInstaller.InsertResult {
+            try check()
+            var q = try query(account)
+            q[kSecValueData as String] = bytes
+            q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            q[kSecAttrSynchronizable as String] = false
+            let status = SecItemAdd(q as CFDictionary, nil)
+            switch status {
+            case errSecSuccess: return .inserted
+            case errSecDuplicateItem: return .alreadyExists
+            default: throw KeychainError.osStatus(status)
+            }
+        }
+        func evidence(_ original: ServerProfile) throws -> EnrollmentActivationIntentPolicy.HistoricalReservation {
+            try historicalActivationEvidence(expected: expected, generation: generation,
+                baselineDigest: baselineDigest, originalProfile: original)
+        }
+        func captured() throws -> EnrollmentActivationIntentPolicy.HistoricalReservation {
+            try recoverActivationBaselineUnderLease(expected: expected, generation: generation, baselineDigest: baselineDigest)
+        }
+        try EnrollmentFreshPreparationPolicy.prepare(verifyOwner: check, recordsAreAbsent: {
+            try !rotationRecordExists(enrollmentActivationAccount) &&
+                !rotationRecordExists(enrollmentBaselineAccount) &&
+                !rotationRecordExists(enrollmentNativeJournalAccount) &&
+                !rotationRecordExists(enrollmentNativeDispatchAccount) &&
+                !rotationRecordExists(enrollmentPublicCommitAccount)
+        }, reserveIntent: {
+            try EnrollmentActivationIntentPolicy.reserve(claim: claim, expected: expected,
+                generation: generation, baselineDigest: baselineDigest, readProfile: profile,
+                readNative: { try readNative()?.metadata }, readPin: {
+                    try check()
+                    return try activationBaselinePin(server: expected.serverPublicKey, client: expected.clientPublicKey)
+                }, readIntent: { try readDeviceOnlyEnrollmentPin("wireguard.enrollment.intent.v1." + suffix) },
+                readClaim: { try readDeviceOnlyEnrollmentPin("wireguard.enrollment.claim.v1." + suffix) },
+                readReservation: { try readDeviceOnlyEnrollmentPin(enrollmentActivationAccount) },
+                insertIfAbsent: { try insert(enrollmentActivationAccount, $0) })
+        }, reserveBaseline: {
+            try EnrollmentActivationBaselinePolicy.reserve(verifyOwner: check, readProfile: { try profile() },
+                readNative: readNative, readEvidence: evidence,
+                readRecord: { try readDeviceOnlyEnrollmentPin(enrollmentBaselineAccount) },
+                insertIfAbsent: { try insert(enrollmentBaselineAccount, $0) })
+        }, reserveJournal: {
+            try EnrollmentNativeActivationJournalPolicy.reserve(verifyOwner: check, readEvidence: captured,
+                readProfile: { try profile() }, readNative: readNative,
+                readJournal: { try readDeviceOnlyEnrollmentPin(enrollmentNativeJournalAccount) },
+                insertIfAbsent: { try insert(enrollmentNativeJournalAccount, $0) })
+        }, verifyPrepared: {
+            guard try EnrollmentNativeActivationJournalPolicy.recover(verifyOwner: check,
+                readEvidence: captured, readProfile: { try profile() }, readNative: readNative,
+                readJournal: { try readDeviceOnlyEnrollmentPin(enrollmentNativeJournalAccount) }) == .baselineBoth,
+                  try !rotationRecordExists(enrollmentNativeDispatchAccount),
+                  try !rotationRecordExists(enrollmentPublicCommitAccount) else {
+                throw EnrollmentFreshPreparationPolicy.Failure.changedEvidence
+            }
+        })
+    }
+
     /// Acquire before requesting native inventory. The future authenticated
     /// callback owner must retain this one-use session until terminal drain.
     /// Its snapshot supplier must check unique disconnected native inventory.
@@ -327,6 +417,10 @@ enum SharedKeychain {
         dispatchID: UUID, verifyOwner: @escaping () throws -> Void) throws -> EnrollmentNativeWriteSession {
         guard Thread.isMainThread else { throw AgentConfigurationError.preferenceRecoveryRequired }
         let journal = SharedPreferenceWriteJournal.current
+        guard claim.matches(expected), generation.uuidString != "00000000-0000-0000-0000-000000000000",
+              dispatchID.uuidString != "00000000-0000-0000-0000-000000000000" else {
+            throw EnrollmentActivationIntentPolicy.Failure.wrongContext
+        }
         let custody = NativeEnrollmentWriteCustody(handles: try acquireCredentialMutationLease(), journal: journal)
         func checkOwner() throws {
             guard Thread.isMainThread else { throw AgentConfigurationError.preferenceRecoveryRequired }
@@ -346,6 +440,8 @@ enum SharedKeychain {
                 throw AgentConfigurationError.preferenceRecoveryRequired
             }
             custody.attempted = true
+            try prepareFreshEnrollmentUnderLease(claim: claim, expected: expected, generation: generation,
+                baselineDigest: baselineDigest, verifyOwner: checkOwner, readNative: { native })
             try reserveEnrollmentNativeDispatchUnderLease(claim: claim, expected: expected, generation: generation,
                 baselineDigest: baselineDigest, dispatchID: dispatchID, verifyOwner: checkOwner, readNative: { native })
             let exact = try evidence()

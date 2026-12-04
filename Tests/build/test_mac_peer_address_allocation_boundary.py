@@ -87,6 +87,7 @@ class MacPeerAllocationBoundaryTests(unittest.TestCase):
         self.assertNotIn("MacEnrollmentAddressReceipt", MAC)
         owner_path = ROOT / "ios/AgentApp/VPN/EnrollmentNativeCallbackOwner.swift"
         public_owner_path = ROOT / "ios/AgentApp/VPN/EnrollmentPublicCallbackOwner.swift"
+        coordinator_path = ROOT / "ios/AgentApp/VPN/EnrollmentPhaseCoordinator.swift"
         for path in (ROOT / "ios").rglob("*.swift"):
             source = path.read_text()
             if path == owner_path:
@@ -109,7 +110,18 @@ class MacPeerAllocationBoundaryTests(unittest.TestCase):
                               "makeEnrollmentNativeWriteSession(", "io.save(", "io.commitProfile(", "io.start(",
                               "SharedProfileStore.save", "startVPNTunnel("):
                     self.assertNotIn(token, source)
+            elif path == coordinator_path:
+                self.assertEqual(source.count("MacEnrollmentAddressReceipt.Expected"), 1)
+                self.assertIn("claim.matches(scope.expected)", source)
+                self.assertIn("EnrollmentNativeCallbackOwner(", source)
+                self.assertIn("EnrollmentPublicCallbackOwner(", source)
+                source = source.replace("MacEnrollmentAddressReceipt.Expected", "")
+                for token in ("VerifiedEnrollmentReceiptPolicy.verify(", "VerifiedEnrollmentReceiptPolicy.claim(",
+                              "makeEnrollmentNativeWriteSession(", "makeEnrollmentPublicCommitSession(",
+                              "io.save(", "io.commitProfile(", "io.start(", "SharedProfileStore.save", "startVPNTunnel("):
+                    self.assertNotIn(token, source)
             else:
+                self.assertNotIn("EnrollmentPhaseCoordinator(", source)
                 self.assertNotIn("makeEnrollmentNativeWriteSession(", source)
                 self.assertNotIn("makeEnrollmentPublicCommitSession(", source)
                 self.assertNotIn("EnrollmentNativeCallbackOwner(", source)

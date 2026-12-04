@@ -179,7 +179,7 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         for token in ("io.commitProfile(", "io.start(", "SharedProfileStore.save("):
             self.assertNotIn(token, owner)
         for path in (ROOT / "ios").rglob("*.swift"):
-            if path.name != "EnrollmentNativeCallbackOwner.swift":
+            if path.name not in ("EnrollmentNativeCallbackOwner.swift", "EnrollmentPhaseCoordinator.swift"):
                 self.assertNotIn("EnrollmentNativeCallbackOwner(", path.read_text())
 
     def test_native_callback_owner_checks_monotonic_deadline_not_just_timer(self):
@@ -268,5 +268,37 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         for token in ("io.save(", "io.start(", "io.commitProfile(", "SecItemDelete(", "SharedProfileStore.save"):
             self.assertNotIn(token, owner)
         for path in (ROOT / "ios").rglob("*.swift"):
-            if path.name != "EnrollmentPublicCallbackOwner.swift":
+            if path.name not in ("EnrollmentPublicCallbackOwner.swift", "EnrollmentPhaseCoordinator.swift"):
                 self.assertNotIn("EnrollmentPublicCallbackOwner(", path.read_text())
+
+    def test_phase_coordinator_binds_lease_and_never_activates(self):
+        source = (ROOT / "ios/AgentApp/VPN/EnrollmentPhaseCoordinator.swift").read_text()
+        for token in ("claim.matches(scope.expected)", "try readFence() == scope",
+                      "now() < deadline", "try verify()", "stage == .native",
+                      "stage == .publicProfile", "cancelled = true"):
+            self.assertIn(token, source)
+        for token in ("SecItemDelete(", "SharedProfileStore.save", "io.start(", "startVPNTunnel("):
+            self.assertNotIn(token, source)
+        for path in (ROOT / "ios").rglob("*.swift"):
+            if path.name != "EnrollmentPhaseCoordinator.swift":
+                self.assertNotIn("EnrollmentPhaseCoordinator(", path.read_text())
+
+    def test_fresh_preparation_under_native_custody_never_replays(self):
+        source = (ROOT / "Shared/SecretStore.swift").read_text()
+        helper = source.split("private static func prepareFreshEnrollmentUnderLease", 1)[1].split("static func makeEnrollmentPublicCommitSession", 1)[0]
+        for token in ("claim.matches(expected)", "EnrollmentActivationIntentPolicy.reserve(",
+                      "EnrollmentActivationBaselinePolicy.reserve(", "EnrollmentNativeActivationJournalPolicy.reserve(",
+                      "EnrollmentNativeActivationJournalPolicy.recover(", "SecItemAdd(",
+                      "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly", "kSecAttrSynchronizable as String] = false",
+                      "SharedPreferenceWriteJournal.current.state == .clear", "native.providerBundleIdentifier"):
+            self.assertIn(token, helper)
+        for token in ("acquireCredentialMutationLease()", "SecItemDelete(", "SecItemUpdate(", "SharedProfileStore.save", "startVPNTunnel("):
+            self.assertNotIn(token, helper)
+        factory = source.split("static func makeEnrollmentNativeWriteSession", 1)[1].split("static func reserveEnrollmentNativeDispatch(", 1)[0]
+        self.assertLess(factory.index("custody.attempted = true"), factory.index("try prepareFreshEnrollmentUnderLease("))
+        self.assertLess(factory.index("try prepareFreshEnrollmentUnderLease("), factory.index("try reserveEnrollmentNativeDispatchUnderLease("))
+        policy = (ROOT / "Shared/EnrollmentActivationBaselinePolicy.swift").read_text().split("enum EnrollmentFreshPreparationPolicy", 1)[1]
+        self.assertLess(policy.index("guard try recordsAreAbsent()"), policy.index("try reserveIntent()"))
+        self.assertLess(policy.index("try reserveIntent()"), policy.index("try reserveBaseline()"))
+        self.assertLess(policy.index("try reserveBaseline()"), policy.index("try reserveJournal()"))
+        self.assertLess(policy.index("try reserveJournal()"), policy.index("try verifyPrepared()"))
