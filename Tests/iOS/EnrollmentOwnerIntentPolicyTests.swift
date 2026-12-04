@@ -323,12 +323,21 @@ final class EnrollmentOwnerIntentPolicyTests: XCTestCase {
                     if loseOwner { validPreparationOwner = false }
                 }, reserveJournal: { try startJournal(); preparations.append("journal") },
                 verifyPrepared: {
-                    XCTAssertEqual(try inspect(), .baselineBoth)
+                    guard try inspect() == .baselineBoth else {
+                        throw EnrollmentFreshPreparationPolicy.Failure.changedEvidence
+                    }
                     preparations.append("verified")
                 })
         }
         XCTAssertThrowsError(try prepareFresh()) // historical records never authorize a new dispatch
         reservation = nil; custody = nil; journal = nil
+        validPreparationOwner = false
+        XCTAssertThrowsError(try prepareFresh())
+        XCTAssertNil(reservation)
+        XCTAssertNil(custody)
+        XCTAssertNil(journal)
+        XCTAssertTrue(preparations.isEmpty)
+        validPreparationOwner = true
         XCTAssertThrowsError(try prepareFresh(interruptBaseline: true))
         XCTAssertNotNil(reservation)
         XCTAssertNotNil(custody)

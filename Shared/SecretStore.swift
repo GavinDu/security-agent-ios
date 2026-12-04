@@ -417,6 +417,10 @@ enum SharedKeychain {
         dispatchID: UUID, verifyOwner: @escaping () throws -> Void) throws -> EnrollmentNativeWriteSession {
         guard Thread.isMainThread else { throw AgentConfigurationError.preferenceRecoveryRequired }
         let journal = SharedPreferenceWriteJournal.current
+        guard claim.matches(expected), generation.uuidString != "00000000-0000-0000-0000-000000000000",
+              dispatchID.uuidString != "00000000-0000-0000-0000-000000000000" else {
+            throw EnrollmentActivationIntentPolicy.Failure.wrongContext
+        }
         let custody = NativeEnrollmentWriteCustody(handles: try acquireCredentialMutationLease(), journal: journal)
         func checkOwner() throws {
             guard Thread.isMainThread else { throw AgentConfigurationError.preferenceRecoveryRequired }

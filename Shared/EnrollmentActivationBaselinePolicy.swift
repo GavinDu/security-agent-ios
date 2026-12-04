@@ -79,7 +79,6 @@ enum EnrollmentActivationBaselinePolicy {
     }
 }
 
- 
 /// Fresh-only orchestration under one cooperating mutation lease. Every
 /// completed or ambiguous insertion leaves a recovery-only marker; never
 /// roll back, retry a partial chain, or use historical evidence as a grant.
