@@ -141,4 +141,55 @@ final class EnrollmentPublicCallbackOwnerTests: XCTestCase {
         wait(for: [done], timeout: 3)
         XCTAssertEqual(loads, 1)
     }
+
+    func testPostPublicationInventoryFailureDoesNotReportSuccessOrRetry() {
+        var io = NativeVPNOperations()
+        var loads = 0
+        var publications = 0
+        enum Fault: Error { case unavailable }
+        io.readStatus = { _ in .disconnected }
+        io.schedule = { _, _ in }
+        io.loadAll = { reply in
+            loads += 1
+            if loads == 1 { reply([self.manager("first")], nil) }
+            else { reply(nil, Fault.unavailable) }
+        }
+        let owner = EnrollmentPublicCallbackOwner(io: io)
+        let done = expectation(description: "readback failed")
+        owner.run(makeSession: {
+            .init(commit: { _ in publications += 1 },
+                  finish: { _ in XCTFail("no terminal observation") })
+        }, completed: { result in
+            if case .failure(let error) = result { XCTAssertTrue(error is Fault) }
+            else { XCTFail("must fail") }
+            done.fulfill()
+        })
+        wait(for: [done], timeout: 3)
+        XCTAssertEqual(publications, 1)
+        XCTAssertEqual(loads, 2)
+        owner.run(makeSession: {
+            XCTFail("one-shot owner cannot replay")
+            return .init(commit: { _ in }, finish: { _ in })
+        }, completed: { result in
+            if case .success = result { XCTFail("must reject reuse") }
+        })
+        XCTAssertEqual(publications, 1)
+    }
+
+    func testConnectedInventoryCannotPublish() {
+        var io = NativeVPNOperations()
+        io.readStatus = { _ in .connected }
+        io.schedule = { _, _ in }
+        io.loadAll = { $0([self.manager("candidate")], nil) }
+        let owner = EnrollmentPublicCallbackOwner(io: io)
+        let done = expectation(description: "connected refused")
+        owner.run(makeSession: {
+            .init(commit: { _ in XCTFail("no publication while connected") },
+                  finish: { _ in XCTFail("no finish") })
+        }, completed: { result in
+            if case .success = result { XCTFail("must fail") }
+            done.fulfill()
+        })
+        wait(for: [done], timeout: 3)
+    }
 }
