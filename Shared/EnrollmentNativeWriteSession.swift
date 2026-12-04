@@ -14,4 +14,7 @@ struct EnrollmentNativeWriteSession {
 /// before the future native inventory request, through write/readback.
 struct EnrollmentPublicCommitSession {
     let commit: (() throws -> NativePreferenceCommitSnapshot?) throws -> Void
+    /// Independently reloaded inventory after publication, still under
+    /// the original leases. Observation only, not durable completion.
+    let finish: (() throws -> NativePreferenceCommitSnapshot?) throws -> Void
 }

@@ -160,6 +160,8 @@ enum SharedKeychain {
         guard Thread.isMainThread else { throw AgentConfigurationError.preferenceRecoveryRequired }
         let deadline = ContinuousClock().now.advanced(by: .seconds(30))
         var handles: [CredentialLifetimeLease]? = try acquireCredentialMutationLease()
+        var attempted = false
+        var published = false
         func checkOwner() throws {
             guard Thread.isMainThread, ContinuousClock().now < deadline,
                   SharedPreferenceWriteJournal.current.state == .clear else {
@@ -175,13 +177,16 @@ enum SharedKeychain {
         }
         try checkOwner()
         return EnrollmentPublicCommitSession(commit: { readNative in
-            guard Thread.isMainThread, let activeHandles = handles else {
+            guard Thread.isMainThread, !attempted, let activeHandles = handles else {
                 throw AgentConfigurationError.preferenceRecoveryRequired
             }
-            // Consume the scope before invoking any external owner callback.
-            // Retaining or copying an exhausted session cannot retain locks.
-            handles = nil
-            defer { withExtendedLifetime(activeHandles) {} }
+            // Consume write authority before any external callback; retain
+            // both leases only after successful synchronous publication.
+            attempted = true
+            defer {
+                if !published { handles = nil }
+                withExtendedLifetime(activeHandles) {}
+            }
             try checkOwner()
             try EnrollmentPublicCommitReservationPolicy.commit(expected: expected, dispatchID: dispatchID,
                 commitID: commitID, verifyOwner: checkOwner, readEvidence: {
@@ -204,6 +209,27 @@ enum SharedKeychain {
                 }, write: { authorization in
                     try SharedProfileStore.saveEnrollmentCandidate(authorization, verifyOwner: checkOwner)
                 })
+            published = true
+        }, finish: { readNative in
+            guard Thread.isMainThread, published, let activeHandles = handles else {
+                throw AgentConfigurationError.preferenceRecoveryRequired
+            }
+            // Consume terminal observation before external callbacks. No
+            // replay or second finish even if the readback throws.
+            handles = nil
+            defer { withExtendedLifetime(activeHandles) {} }
+            try checkOwner()
+            guard try EnrollmentPublicCommitReservationPolicy.recover(expected: expected,
+                dispatchID: dispatchID, commitID: commitID, verifyOwner: checkOwner, readEvidence: {
+                    try recoverActivationBaselineUnderLease(expected: expected, generation: generation,
+                        baselineDigest: baselineDigest)
+                }, readJournal: { try readDeviceOnlyEnrollmentPin(enrollmentNativeJournalAccount) },
+                readDispatch: { try readDeviceOnlyEnrollmentPin(enrollmentNativeDispatchAccount) },
+                readProfile: { SharedProfileStore.load() }, readNative: readNative,
+                readRecord: { try readDeviceOnlyEnrollmentPin(enrollmentPublicCommitAccount) }) == .candidateBoth else {
+                throw AgentConfigurationError.preferenceRecoveryRequired
+            }
+            try checkOwner()
         })
     }
 
