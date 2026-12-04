@@ -234,6 +234,9 @@ enum SharedKeychain {
             guard try evidence() == exact,
                   EnrollmentNativeActivationJournalPolicy.observe(exact, profile: SharedProfileStore.load(),
                     native: native) == .nativeCandidateOnly else { throw AgentConfigurationError.nativeProfileMismatch }
+            // The final Keychain/profile reads may have consumed the remaining
+            // authorization lifetime; recheck immediately before retirement.
+            try checkOwner()
             try custody.journal.finish(token)
             custody.token = nil
         })
