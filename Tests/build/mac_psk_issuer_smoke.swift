@@ -86,6 +86,62 @@ struct MacPSKIssuerSmoke {
         do { _ = try await fifth.prepare(); fatalError("expired session staged secret") }
         catch MacPSKIssuerSession.Failure.expired {}
         precondition(expired.inserts == 0)
+        // The fake daemon supplies proof from its independently simulated
+        // installed key. This is not a live Rust daemon acceptance test.
+        let attestationStore = Storage(), attestor = try make(attestationStore)
+        let attestationWire = try await attestor.prepare()
+        let attestationAck = try await acknowledgment(attestationWire)
+        let expected = PeerPSKInstallationEvidencePolicy.Expected(serverPublicKey: context.serverPublicKey,
+            requirement: context.requirement, daemonGeneration: UUID(), rosterEpoch: UUID(),
+            rosterRevision: 1, challenge: Data(repeating: 8, count: 32))
+        let signer = Curve25519.Signing.PrivateKey()
+        let installed = try PeerPSKBindingPolicy.select(serverPublicKey: context.serverPublicKey,
+            clientPublicKey: context.requirement.clientPublicKey, legacyPresent: false,
+            boundRecord: attestationStore.bytes, requirement: context.requirement)!
+        let assertion = try await attestor.confirmAndAttestInstallation(attestationAck, expected: expected,
+            readInstalledProof: { e in
+                try PeerPSKInstallationEvidencePolicy.makeProof(assertion: .init(expected: e), secret: installed)
+            }, signingKey: signer)
+        precondition(signer.publicKey.isValidSignature(assertion.signature, for:
+            PeerPSKInstallationEvidencePolicy.signingMessage(assertionBytes: assertion.bytes, proof: assertion.proof)))
+        let decoded = try JSONDecoder().decode(PeerPSKInstallationEvidencePolicy.Assertion.self, from: assertion.bytes)
+        precondition(decoded.expected == expected)
+        let proofValid = try PeerPSKInstallationEvidencePolicy.acceptsProof(assertion.proof, assertion: decoded, secret: installed)
+        precondition(proofValid)
+        do { _ = try await attestor.confirm(attestationAck); fatalError("attestation replay") }
+        catch MacPSKIssuerSession.Failure.spent {}
+
+        let mismatchStore = Storage(), mismatch = try make(mismatchStore)
+        let mismatchWire = try await mismatch.prepare()
+        let mismatchAck = try await acknowledgment(mismatchWire)
+        do {
+            _ = try await mismatch.confirmAndAttestInstallation(mismatchAck, expected: expected,
+                readInstalledProof: { e in
+                    let wrong = Data(repeating: 3, count: 32)
+                    return try PeerPSKInstallationEvidencePolicy.makeProof(assertion: .init(expected: e), secret: wrong)
+                }, signingKey: signer)
+            fatalError("mismatched installed proof")
+        } catch MacPSKIssuerSession.Failure.invalidInstallation {}
+        do { _ = try await mismatch.confirm(mismatchAck); fatalError("mismatch replay") }
+        catch MacPSKIssuerSession.Failure.spent {}
+        final class Observations: @unchecked Sendable { var count = 0 }
+        let driftStore = Storage(), drifting = try make(driftStore), observations = Observations()
+        let driftWire = try await drifting.prepare()
+        let driftAck = try await acknowledgment(driftWire)
+        let driftSecret = try PeerPSKBindingPolicy.select(serverPublicKey: context.serverPublicKey,
+            clientPublicKey: context.requirement.clientPublicKey, legacyPresent: false,
+            boundRecord: driftStore.bytes, requirement: context.requirement)!
+        do {
+            _ = try await drifting.confirmAndAttestInstallation(driftAck, expected: expected,
+                readInstalledProof: { e in
+                    observations.count += 1
+                    if observations.count == 2 { driftStore.owner = false }
+                    return try PeerPSKInstallationEvidencePolicy.makeProof(assertion: .init(expected: e), secret: driftSecret)
+                }, signingKey: signer)
+            fatalError("lost owner returned assertion")
+        } catch Storage.Fault.lost {}
+        precondition(observations.count == 2)
         print("Mac PSK issuer: durable stage before wire, exact acknowledgment, replay and interruption OK")
+        print("Mac PSK issuer: fenced installation proof, mismatch and owner loss OK")
     }
 }
