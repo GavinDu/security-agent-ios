@@ -236,3 +236,20 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         for path in (ROOT / "ios").rglob("*.swift"):
             for token in ("makeEnrollmentPublicCommitSession(", "saveEnrollmentCandidate("):
                 self.assertNotIn(token, path.read_text())
+
+    def test_public_commit_recovery_is_read_only_and_independently_scoped(self):
+        source = (ROOT / "Shared/SecretStore.swift").read_text()
+        recovery = source.split("static func recoverEnrollmentPublicCommit", 1)[1].split("static func reserveEnrollmentPublicCommit", 1)[0]
+        for token in ("acquireCredentialMutationLease()", "SharedPreferenceWriteJournal.current.state == .clear",
+                      "EnrollmentPublicCommitReservationPolicy.recover(", "recoverActivationBaselineUnderLease(",
+                      "readDeviceOnlyEnrollmentPin(enrollmentPublicCommitAccount)", "Task.checkCancellation()"):
+            self.assertIn(token, recovery)
+        for token in ("SecItemAdd(", "SecItemUpdate(", "SecItemDelete(", "SharedProfileStore.save", "startVPNTunnel("):
+            self.assertNotIn(token, recovery)
+        policy = (ROOT / "Shared/EnrollmentNativeDispatchPolicy.swift").read_text().split("enum EnrollmentPublicCommitReservationPolicy", 1)[1]
+        recovery = policy.split("static func recover(", 1)[1].split("final class WriteAuthorization", 1)[0]
+        for token in ("verifyHistorical(expected: expected", "try readRecord() == exact",
+                      "first == second", "first != .baselineBoth"):
+            self.assertIn(token, recovery)
+        for token in ("insertIfAbsent", "WriteAuthorization(", "reserveAndMaybeWrite"):
+            self.assertNotIn(token, recovery)
