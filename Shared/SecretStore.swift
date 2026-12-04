@@ -150,6 +150,63 @@ enum SharedKeychain {
         return data
     }
 
+    /// Acquire before requesting native inventory. The future authenticated
+    /// callback owner must retain this one-use session until terminal drain.
+    /// Its snapshot supplier must check unique disconnected native inventory.
+    /// No startup, rollback, durable completion or evidence retirement.
+    static func makeEnrollmentPublicCommitSession(expected: MacEnrollmentAddressReceipt.Expected,
+        generation: UUID, baselineDigest: String, dispatchID: UUID, commitID: UUID,
+        verifyOwner: @escaping () throws -> Void) throws -> EnrollmentPublicCommitSession {
+        guard Thread.isMainThread else { throw AgentConfigurationError.preferenceRecoveryRequired }
+        let deadline = ContinuousClock().now.advanced(by: .seconds(30))
+        var handles: [CredentialLifetimeLease]? = try acquireCredentialMutationLease()
+        func checkOwner() throws {
+            guard Thread.isMainThread, ContinuousClock().now < deadline,
+                  SharedPreferenceWriteJournal.current.state == .clear else {
+                throw AgentConfigurationError.preferenceRecoveryRequired
+            }
+            try Task.checkCancellation()
+            try verifyOwner()
+            try Task.checkCancellation()
+            guard ContinuousClock().now < deadline,
+                  SharedPreferenceWriteJournal.current.state == .clear else {
+                throw AgentConfigurationError.preferenceRecoveryRequired
+            }
+        }
+        try checkOwner()
+        return EnrollmentPublicCommitSession(commit: { readNative in
+            guard Thread.isMainThread, let activeHandles = handles else {
+                throw AgentConfigurationError.preferenceRecoveryRequired
+            }
+            // Consume the scope before invoking any external owner callback.
+            // Retaining or copying an exhausted session cannot retain locks.
+            handles = nil
+            defer { withExtendedLifetime(activeHandles) {} }
+            try checkOwner()
+            try EnrollmentPublicCommitReservationPolicy.commit(expected: expected, dispatchID: dispatchID,
+                commitID: commitID, verifyOwner: checkOwner, readEvidence: {
+                    try recoverActivationBaselineUnderLease(expected: expected, generation: generation,
+                        baselineDigest: baselineDigest)
+                }, readJournal: { try readDeviceOnlyEnrollmentPin(enrollmentNativeJournalAccount) },
+                readDispatch: { try readDeviceOnlyEnrollmentPin(enrollmentNativeDispatchAccount) },
+                readProfile: { SharedProfileStore.load() }, readNative: readNative,
+                readRecord: { try readDeviceOnlyEnrollmentPin(enrollmentPublicCommitAccount) },
+                insertIfAbsent: { bytes in
+                    var q = try query(enrollmentPublicCommitAccount)
+                    q[kSecValueData as String] = bytes
+                    q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+                    q[kSecAttrSynchronizable as String] = false
+                    switch SecItemAdd(q as CFDictionary, nil) {
+                    case errSecSuccess: return .inserted
+                    case errSecDuplicateItem: return .alreadyExists
+                    case let status: throw KeychainError.osStatus(status)
+                    }
+                }, write: { authorization in
+                    try SharedProfileStore.saveEnrollmentCandidate(authorization, verifyOwner: checkOwner)
+                })
+        })
+    }
+
     /// Trusted future owner only. Reserve public commitment under both leases
     /// after exact native candidate readback and a clear generic OS journal.
     /// No profile write, marker retirement, activation or retry authority.

@@ -286,6 +286,30 @@ enum SharedProfileStore {
             throw AgentConfigurationError.invalidProfileData
         }
     }
+
+    /// Enrollment-only publication. Ordinary save remains unable to write
+    /// V4. The policy creates a single-use capability only after durable
+    /// reservation; this entry never starts VPN or retires evidence.
+    static func saveEnrollmentCandidate(_ authorization: EnrollmentPublicCommitReservationPolicy.WriteAuthorization,
+        verifyOwner: () throws -> Void) throws {
+        guard Thread.isMainThread else { throw AgentConfigurationError.preferenceRecoveryRequired }
+        let pair = try authorization.consume()
+        let validated = try pair.candidate.validated()
+        guard validated == pair.candidate, validated.enrollmentAddress != nil,
+              load() == pair.baseline,
+              let defaults = UserDefaults(suiteName: AgentConstants.appGroup) else {
+            throw AgentConfigurationError.preferenceRecoveryRequired
+        }
+        let bytes = try JSONEncoder().encode(validated)
+        guard SharedProfileDataPolicy.accepts(bytes), load() == pair.baseline else {
+            throw AgentConfigurationError.invalidProfileData
+        }
+        try verifyOwner()
+        defaults.set(bytes, forKey: key)
+        guard SharedProfileReadbackPolicy.accepts(expected: bytes, observed: defaults.data(forKey: key)),
+              load() == validated else { throw AgentConfigurationError.invalidProfileData }
+        try verifyOwner()
+    }
 }
 
 /// Shared location, accessed by app and PacketTunnel on iOS. Missing or
