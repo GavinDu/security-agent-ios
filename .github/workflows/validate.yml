@@ -506,6 +506,7 @@ jobs:
           swiftc -swift-version 5 -o "$RUNNER_TEMP/mac-psk-issuer-tests" \
             Shared/CanonicalWireGuardPublicKeyPolicy.swift Shared/PeerPSKBindingPolicy.swift \
             Shared/PeerPSKConfidentialEnvelope.swift Shared/PeerPSKInstallationEvidencePolicy.swift \
+            Shared/ImmutableIdentityInstaller.swift \
             macos/AgentMac/MacPSKIssuerSession.swift Tests/build/mac_psk_issuer_smoke.swift
           "$RUNNER_TEMP/mac-psk-issuer-tests"
       - name: Execute credential lifetime exclusion across native processes
