@@ -207,6 +207,35 @@ enum SharedKeychain {
         })
     }
 
+    /// Read-only recovery of an exact public commitment under both leases.
+    /// No remote freshness, replay, repair, marker retirement or activation.
+    static func recoverEnrollmentPublicCommit(expected: MacEnrollmentAddressReceipt.Expected,
+        generation: UUID, baselineDigest: String, dispatchID: UUID, commitID: UUID,
+        verifyOwner: () throws -> Void, readNative: () throws -> NativePreferenceCommitSnapshot?)
+        throws -> EnrollmentNativeActivationJournalPolicy.Observation {
+        guard Thread.isMainThread else { throw AgentConfigurationError.preferenceRecoveryRequired }
+        let lease = try acquireCredentialMutationLease()
+        defer { withExtendedLifetime(lease) {} }
+        return try EnrollmentPublicCommitReservationPolicy.recover(expected: expected,
+            dispatchID: dispatchID, commitID: commitID, verifyOwner: {
+                try Task.checkCancellation()
+                guard SharedPreferenceWriteJournal.current.state == .clear else {
+                    throw AgentConfigurationError.preferenceRecoveryRequired
+                }
+                try verifyOwner()
+                try Task.checkCancellation()
+                guard SharedPreferenceWriteJournal.current.state == .clear else {
+                    throw AgentConfigurationError.preferenceRecoveryRequired
+                }
+            }, readEvidence: {
+                try recoverActivationBaselineUnderLease(expected: expected, generation: generation,
+                    baselineDigest: baselineDigest)
+            }, readJournal: { try readDeviceOnlyEnrollmentPin(enrollmentNativeJournalAccount) },
+            readDispatch: { try readDeviceOnlyEnrollmentPin(enrollmentNativeDispatchAccount) },
+            readProfile: { SharedProfileStore.load() }, readNative: readNative,
+            readRecord: { try readDeviceOnlyEnrollmentPin(enrollmentPublicCommitAccount) })
+    }
+
     /// Trusted future owner only. Reserve public commitment under both leases
     /// after exact native candidate readback and a clear generic OS journal.
     /// No profile write, marker retirement, activation or retry authority.

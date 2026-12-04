@@ -112,6 +112,58 @@ enum EnrollmentPublicCommitReservationPolicy {
         let candidateDigest: String
     }
 
+    private static func canonical(commitID: UUID, dispatchID: UUID, evidence: Evidence, dispatch: Data) throws -> Data {
+        guard commitID.uuidString != "00000000-0000-0000-0000-000000000000",
+              commitID != dispatchID else { throw Failure.wrongContext }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let bytes = try encoder.encode(Record(version: 1, commitID: commitID, dispatchID: dispatchID,
+            dispatchDigest: Data(SHA256.hash(data: dispatch)), activationIntentDigest: evidence.recordDigest,
+            binding: evidence.binding, baselineDigest: evidence.baselineDigest, candidateDigest: evidence.candidateDigest))
+        guard (1...4096).contains(bytes.count) else { throw Failure.conflictingReservation }
+        return bytes
+    }
+
+    /// Historical observation only. An exact record and stable candidate
+    /// stores do not prove durable completion or authorize a second write.
+    /// Caller retains both local leases and supplies independent IDs and
+    /// freshly observed disconnected native inventory.
+    static func recover(expected: Expected, dispatchID: UUID, commitID: UUID,
+        verifyOwner: () throws -> Void, readEvidence: () throws -> Evidence,
+        readJournal: () throws -> Data?, readDispatch: () throws -> Data?,
+        readProfile: () throws -> ServerProfile?, readNative: () throws -> NativePreferenceCommitSnapshot?,
+        readRecord: () throws -> Data?) throws -> EnrollmentNativeActivationJournalPolicy.Observation {
+        try verifyOwner()
+        let evidence = try readEvidence()
+        func dispatchBytes() throws -> Data {
+            try EnrollmentNativeDispatchPolicy.verifyHistorical(expected: expected, dispatchID: dispatchID,
+                readEvidence: {
+                    guard try readEvidence() == evidence else { throw Failure.changedEvidence }
+                    return evidence
+                }, readJournal: readJournal, readDispatch: readDispatch)
+        }
+        let dispatch = try dispatchBytes()
+        let exact = try canonical(commitID: commitID, dispatchID: dispatchID, evidence: evidence, dispatch: dispatch)
+        func check() throws {
+            try verifyOwner()
+            guard try dispatchBytes() == dispatch, try readRecord() == exact else {
+                throw Failure.conflictingReservation
+            }
+            try verifyOwner()
+        }
+        try check()
+        let first = EnrollmentNativeActivationJournalPolicy.observe(evidence,
+            profile: try readProfile(), native: try readNative())
+        try check()
+        let second = EnrollmentNativeActivationJournalPolicy.observe(evidence,
+            profile: try readProfile(), native: try readNative())
+        try check()
+        // A reservation could only be inserted with the native candidate.
+        // Even an exact baseline pair is unexpected here, not retry authority.
+        guard first == second, first != .baselineBoth else { return .inconsistent }
+        return first
+    }
+
     /// A synchronous, one-use capability, valid only inside the policy's
     /// write callback. Never a durable or replayable activation permit.
     final class WriteAuthorization {
@@ -176,12 +228,7 @@ enum EnrollmentPublicCommitReservationPolicy {
                 }, readJournal: readJournal, readDispatch: readDispatch)
         }
         let dispatch = try dispatchBytes()
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let bytes = try encoder.encode(Record(version: 1, commitID: commitID, dispatchID: dispatchID,
-            dispatchDigest: Data(SHA256.hash(data: dispatch)), activationIntentDigest: evidence.recordDigest,
-            binding: evidence.binding, baselineDigest: evidence.baselineDigest, candidateDigest: evidence.candidateDigest))
-        guard (1...4096).contains(bytes.count) else { throw Failure.conflictingReservation }
+        let bytes = try canonical(commitID: commitID, dispatchID: dispatchID, evidence: evidence, dispatch: dispatch)
         func check() throws {
             try verifyOwner()
             guard try dispatchBytes() == dispatch else { throw Failure.changedEvidence }
