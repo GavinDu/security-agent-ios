@@ -21,15 +21,15 @@ final class EnrollmentPhaseCoordinatorTests: XCTestCase {
         let done = expectation(description: "terminal observation")
         owner.run(scope: expected, deadline: ContinuousClock().now.advanced(by: .seconds(10)),
             readFence: { expected }, native: { verify, reply in
-                XCTAssertNoThrow(try verify())
+                do { try verify() } catch { XCTFail("unexpected fence failure: \(error)"); reply(.failure(error)); return }
                 nativeReply = reply
             }, publish: { verify, reply in
-                XCTAssertNoThrow(try verify())
+                do { try verify() } catch { XCTFail("unexpected fence failure: \(error)"); reply(.failure(error)); return }
                 publications += 1
                 publicReply = reply
                 published.fulfill()
             }, completed: { result in
-                XCTAssertNoThrow(try result.get())
+                if case .failure(let error) = result { XCTFail("unexpected terminal failure: \(error)") }
                 done.fulfill()
             })
         nativeReply?(.success(()))
