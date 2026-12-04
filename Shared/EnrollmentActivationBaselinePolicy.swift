@@ -78,3 +78,27 @@ enum EnrollmentActivationBaselinePolicy {
         return evidence
     }
 }
+
+ 
+/// Fresh-only orchestration under one cooperating mutation lease. Every
+/// completed or ambiguous insertion leaves a recovery-only marker; never
+/// roll back, retry a partial chain, or use historical evidence as a grant.
+enum EnrollmentFreshPreparationPolicy {
+    enum Failure: Error, Equatable { case occupied, changedEvidence }
+
+    static func prepare(verifyOwner: () throws -> Void, recordsAreAbsent: () throws -> Bool,
+                        reserveIntent: () throws -> Void, reserveBaseline: () throws -> Void,
+                        reserveJournal: () throws -> Void, verifyPrepared: () throws -> Void) throws {
+        try verifyOwner()
+        guard try recordsAreAbsent() else { throw Failure.occupied }
+        try verifyOwner()
+        try reserveIntent()
+        try verifyOwner()
+        try reserveBaseline()
+        try verifyOwner()
+        try reserveJournal()
+        try verifyOwner()
+        try verifyPrepared()
+        try verifyOwner()
+    }
+}
