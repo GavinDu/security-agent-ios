@@ -195,3 +195,21 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         source = (ROOT / "Shared/SecretStore.swift").read_text()
         terminal = source.split("finish: { native in", 1)[1].split("custody.token = nil", 1)[0]
         self.assertRegex(terminal, r"try checkOwner\(\)\s+try custody\.journal\.finish\(token\)")
+
+    def test_public_commit_reservation_is_device_only_and_never_publishes(self):
+        source = (ROOT / "Shared/SecretStore.swift").read_text()
+        reserve = source.split("static func reserveEnrollmentPublicCommit", 1)[1].split("private final class NativeEnrollmentWriteCustody", 1)[0]
+        for token in ("acquireCredentialMutationLease()", "SharedPreferenceWriteJournal.current.state == .clear",
+                      "EnrollmentPublicCommitReservationPolicy.reserve(", "SecItemAdd(",
+                      "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly", "kSecAttrSynchronizable as String] = false"):
+            self.assertIn(token, reserve)
+        for token in ("SecItemUpdate(", "SecItemDelete(", "SharedProfileStore.save("):
+            self.assertNotIn(token, reserve)
+        gate = source.split("static func requireCredentialStartupClear", 1)[1].split("private static func pskStageExists", 1)[0]
+        self.assertIn("rotationRecordExists(enrollmentPublicCommitAccount)", gate)
+        for path in (ROOT / "ios").rglob("*.swift"):
+            self.assertNotIn("reserveEnrollmentPublicCommit(", path.read_text())
+        policy = (ROOT / "Shared/EnrollmentNativeDispatchPolicy.swift").read_text().split("enum EnrollmentPublicCommitReservationPolicy", 1)[1]
+        for token in ("verifyHistorical(expected: expected", "SHA256.hash(data: dispatch)", "== .nativeCandidateOnly",
+                      "guard result == .inserted", "try readRecord() == bytes"):
+            self.assertIn(token, policy)

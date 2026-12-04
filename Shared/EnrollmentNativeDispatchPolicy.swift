@@ -77,8 +77,9 @@ enum EnrollmentNativeDispatchPolicy {
     /// Read-only proof that the exact dispatch reservation exists, not that
     /// a save was submitted or settled. Independent dispatch ID is required.
     /// No retry, repair, commit, activation or marker retirement.
+    @discardableResult
     static func verifyHistorical(expected: Expected, dispatchID: UUID, readEvidence: () throws -> Evidence,
-        readJournal: () throws -> Data?, readDispatch: () throws -> Data?) throws {
+        readJournal: () throws -> Data?, readDispatch: () throws -> Data?) throws -> Data {
         guard let stored = try readDispatch() else { throw Failure.missingDispatch }
         let evidence = try readEvidence()
         guard (1...4096).contains(stored.count),
@@ -86,5 +87,72 @@ enum EnrollmentNativeDispatchPolicy {
               try readEvidence() == evidence, try readDispatch() == stored,
               try canonical(expected: expected, dispatchID: dispatchID, evidence: evidence, journal: try readJournal()) == stored,
               try readDispatch() == stored else { throw Failure.conflictingDispatch }
+        return stored
+    }
+}
+
+/// Durable one-shot reservation of the next public-profile write. No profile
+/// publication or activation: a reservation can survive an interrupted insert.
+/// Caller supplies independent live owner authorization and a unique, freshly
+/// read disconnected native snapshot under both cooperating mutation leases.
+enum EnrollmentPublicCommitReservationPolicy {
+    typealias Expected = MacEnrollmentAddressReceipt.Expected
+    typealias Evidence = EnrollmentActivationIntentPolicy.HistoricalReservation
+    enum Failure: Error, Equatable {
+        case wrongContext, notNativeCandidateOnly, changedEvidence, alreadyReserved, conflictingReservation
+    }
+    private struct Record: Codable {
+        let version: Int
+        let commitID: UUID
+        let dispatchID: UUID
+        let dispatchDigest: Data
+        let activationIntentDigest: Data
+        let binding: EnrollmentAddressBinding
+        let baselineDigest: String
+        let candidateDigest: String
+    }
+
+    static func reserve(expected: Expected, dispatchID: UUID, commitID: UUID,
+        verifyOwner: () throws -> Void, readEvidence: () throws -> Evidence,
+        readJournal: () throws -> Data?, readDispatch: () throws -> Data?,
+        readProfile: () throws -> ServerProfile?, readNative: () throws -> NativePreferenceCommitSnapshot?,
+        readRecord: () throws -> Data?, insertIfAbsent: (Data) throws -> ImmutableIdentityInstaller.InsertResult) throws {
+        guard commitID.uuidString != "00000000-0000-0000-0000-000000000000",
+              commitID != dispatchID else { throw Failure.wrongContext }
+        try verifyOwner()
+        let evidence = try readEvidence()
+        func dispatchBytes() throws -> Data {
+            try EnrollmentNativeDispatchPolicy.verifyHistorical(expected: expected, dispatchID: dispatchID,
+                readEvidence: {
+                    guard try readEvidence() == evidence else { throw Failure.changedEvidence }
+                    return evidence
+                }, readJournal: readJournal, readDispatch: readDispatch)
+        }
+        let dispatch = try dispatchBytes()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let bytes = try encoder.encode(Record(version: 1, commitID: commitID, dispatchID: dispatchID,
+            dispatchDigest: Data(SHA256.hash(data: dispatch)), activationIntentDigest: evidence.recordDigest,
+            binding: evidence.binding, baselineDigest: evidence.baselineDigest, candidateDigest: evidence.candidateDigest))
+        guard (1...4096).contains(bytes.count) else { throw Failure.conflictingReservation }
+        func check() throws {
+            try verifyOwner()
+            guard try dispatchBytes() == dispatch else { throw Failure.changedEvidence }
+            guard EnrollmentNativeActivationJournalPolicy.observe(evidence, profile: try readProfile(),
+                native: try readNative()) == .nativeCandidateOnly else { throw Failure.notNativeCandidateOnly }
+            try verifyOwner()
+            guard try dispatchBytes() == dispatch else { throw Failure.changedEvidence }
+        }
+        try check()
+        if let existing = try readRecord() {
+            throw existing == bytes ? Failure.alreadyReserved : Failure.conflictingReservation
+        }
+        try check()
+        try verifyOwner()
+        let result = try insertIfAbsent(bytes)
+        try check()
+        guard try readRecord() == bytes else { throw Failure.conflictingReservation }
+        try verifyOwner()
+        guard result == .inserted else { throw Failure.alreadyReserved }
     }
 }
