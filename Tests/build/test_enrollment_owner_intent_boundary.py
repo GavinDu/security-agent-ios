@@ -213,3 +213,25 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         for token in ("verifyHistorical(expected: expected", "SHA256.hash(data: dispatch)", "== .nativeCandidateOnly",
                       "guard result == .inserted", "try readRecord() == bytes"):
             self.assertIn(token, policy)
+
+    def test_public_commit_writer_requires_scoped_capability_and_retains_markers(self):
+        source = (ROOT / "Shared/SecretStore.swift").read_text()
+        writer = source.split("static func makeEnrollmentPublicCommitSession", 1)[1].split("static func reserveEnrollmentPublicCommit", 1)[0]
+        for token in ("acquireCredentialMutationLease()", "withExtendedLifetime(handles)", "guard !attempted",
+                      "ContinuousClock().now < deadline", "EnrollmentPublicCommitReservationPolicy.commit(",
+                      "SharedProfileStore.saveEnrollmentCandidate(", "SecItemAdd("):
+            self.assertIn(token, writer)
+        self.assertLess(writer.index("acquireCredentialMutationLease()"), writer.index("return EnrollmentPublicCommitSession"))
+        for token in ("SecItemDelete(", "SecItemUpdate(", "startVPNTunnel("):
+            self.assertNotIn(token, writer)
+        store = (ROOT / "Shared/AgentConfig.swift").read_text()
+        ordinary = store.split("static func save(_ profile: ServerProfile)", 1)[1].split("static func saveEnrollmentCandidate", 1)[0]
+        self.assertIn("validated.enrollmentAddress == nil, load()?.enrollmentAddress == nil", ordinary)
+        actual = store.split("static func saveEnrollmentCandidate", 1)[1].split("enum SharedPreferenceWriteJournal", 1)[0]
+        self.assertLess(actual.index("authorization.consume()"), actual.index("defaults.set("))
+        self.assertRegex(actual, r"try verifyOwner\(\)\s+defaults\.set")
+        self.assertIn("SharedProfileReadbackPolicy.accepts(", actual)
+        self.assertIn("load() == validated", actual)
+        for path in (ROOT / "ios").rglob("*.swift"):
+            for token in ("makeEnrollmentPublicCommitSession(", "saveEnrollmentCandidate("):
+                self.assertNotIn(token, path.read_text())

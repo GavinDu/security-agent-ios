@@ -9,3 +9,9 @@ struct EnrollmentNativeWriteSession {
     let verifyBeforeSubmit: (NativePreferenceCommitSnapshot) throws -> Void
     let finish: (NativePreferenceCommitSnapshot) throws -> Void
 }
+
+/// Scoped synchronous continuation. Factory holds both descriptor leases
+/// before the future native inventory request, through write/readback.
+struct EnrollmentPublicCommitSession {
+    let commit: (() throws -> NativePreferenceCommitSnapshot?) throws -> Void
+}

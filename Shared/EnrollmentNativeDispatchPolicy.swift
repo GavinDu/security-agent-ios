@@ -112,11 +112,57 @@ enum EnrollmentPublicCommitReservationPolicy {
         let candidateDigest: String
     }
 
+    /// A synchronous, one-use capability, valid only inside the policy's
+    /// write callback. Never a durable or replayable activation permit.
+    final class WriteAuthorization {
+        private let baseline: ServerProfile
+        private let candidate: ServerProfile
+        private var available = true
+        fileprivate init(baseline: ServerProfile, candidate: ServerProfile) {
+            self.baseline = baseline
+            self.candidate = candidate
+        }
+        func consume() throws -> (baseline: ServerProfile, candidate: ServerProfile) {
+            guard Thread.isMainThread, available else { throw Failure.changedEvidence }
+            available = false
+            return (baseline, candidate)
+        }
+        fileprivate func invalidate() { available = false }
+    }
+
     static func reserve(expected: Expected, dispatchID: UUID, commitID: UUID,
         verifyOwner: () throws -> Void, readEvidence: () throws -> Evidence,
         readJournal: () throws -> Data?, readDispatch: () throws -> Data?,
         readProfile: () throws -> ServerProfile?, readNative: () throws -> NativePreferenceCommitSnapshot?,
         readRecord: () throws -> Data?, insertIfAbsent: (Data) throws -> ImmutableIdentityInstaller.InsertResult) throws {
+        try reserveAndMaybeWrite(expected: expected, dispatchID: dispatchID, commitID: commitID,
+            verifyOwner: verifyOwner, readEvidence: readEvidence, readJournal: readJournal,
+            readDispatch: readDispatch, readProfile: readProfile, readNative: readNative,
+            readRecord: readRecord, insertIfAbsent: insertIfAbsent, write: nil)
+    }
+
+    /// Reserve and publish within one cooperating owner scope. A matching
+    /// immediate readback is not durable OS/App Group completion. Keep all
+    /// enrollment records, even on success, and never authorize activation.
+    static func commit(expected: Expected, dispatchID: UUID, commitID: UUID,
+        verifyOwner: () throws -> Void, readEvidence: () throws -> Evidence,
+        readJournal: () throws -> Data?, readDispatch: () throws -> Data?,
+        readProfile: () throws -> ServerProfile?, readNative: () throws -> NativePreferenceCommitSnapshot?,
+        readRecord: () throws -> Data?, insertIfAbsent: (Data) throws -> ImmutableIdentityInstaller.InsertResult,
+        write: @escaping (WriteAuthorization) throws -> Void) throws {
+        guard Thread.isMainThread else { throw Failure.changedEvidence }
+        try reserveAndMaybeWrite(expected: expected, dispatchID: dispatchID, commitID: commitID,
+            verifyOwner: verifyOwner, readEvidence: readEvidence, readJournal: readJournal,
+            readDispatch: readDispatch, readProfile: readProfile, readNative: readNative,
+            readRecord: readRecord, insertIfAbsent: insertIfAbsent, write: write)
+    }
+
+    private static func reserveAndMaybeWrite(expected: Expected, dispatchID: UUID, commitID: UUID,
+        verifyOwner: () throws -> Void, readEvidence: () throws -> Evidence,
+        readJournal: () throws -> Data?, readDispatch: () throws -> Data?,
+        readProfile: () throws -> ServerProfile?, readNative: () throws -> NativePreferenceCommitSnapshot?,
+        readRecord: () throws -> Data?, insertIfAbsent: (Data) throws -> ImmutableIdentityInstaller.InsertResult,
+        write: ((WriteAuthorization) throws -> Void)?) throws {
         guard commitID.uuidString != "00000000-0000-0000-0000-000000000000",
               commitID != dispatchID else { throw Failure.wrongContext }
         try verifyOwner()
@@ -154,5 +200,35 @@ enum EnrollmentPublicCommitReservationPolicy {
         guard try readRecord() == bytes else { throw Failure.conflictingReservation }
         try verifyOwner()
         guard result == .inserted else { throw Failure.alreadyReserved }
+        guard let write else { return }
+
+        // Reconstruct, never accept a candidate provided by an external
+        // caller. An exact original V2 digest binds all public fields.
+        guard let baseline = try readProfile(),
+              baseline.nativeBindingVersion == NativeProfileBindingPolicy.requiredVersion,
+              try baseline.publicProfileDigest() == evidence.baselineDigest else {
+            throw Failure.notNativeCandidateOnly
+        }
+        var candidate = baseline
+        candidate.enrollmentAddress = evidence.binding
+        guard try candidate.publicProfileDigest() == evidence.candidateDigest else {
+            throw Failure.changedEvidence
+        }
+        try check()
+        guard try readRecord() == bytes, try readProfile() == baseline else {
+            throw Failure.changedEvidence
+        }
+        try verifyOwner()
+        let authorization = WriteAuthorization(baseline: baseline, candidate: candidate)
+        defer { authorization.invalidate() }
+        try write(authorization)
+        try verifyOwner()
+        guard try dispatchBytes() == dispatch, try readRecord() == bytes,
+              try readProfile() == candidate,
+              EnrollmentNativeActivationJournalPolicy.observe(evidence, profile: candidate,
+                native: try readNative()) == .candidateBoth else { throw Failure.changedEvidence }
+        try verifyOwner()
+        guard try readRecord() == bytes, try readProfile() == candidate else { throw Failure.changedEvidence }
+        try verifyOwner()
     }
 }

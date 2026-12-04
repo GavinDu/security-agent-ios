@@ -409,7 +409,48 @@ final class EnrollmentOwnerIntentPolicyTests: XCTestCase {
         try reservePublic(id: commitID, dispatchIDToUse: dispatchID)
         XCTAssertEqual(commitWrites, 3)
         XCTAssertEqual(shared, profile)
-        shared = candidate
+
+        // Actual publication is a distinct fresh one-shot operation, never
+        // a replay of an existing reservation. Keep markers even on success.
+        var profileWrites = 0
+        var retainedAuthorization: C.WriteAuthorization?
+        func publish(failAfterWrite: Bool = false, loseOwnerAfterWrite: Bool = false) throws {
+            try C.commit(expected: expected, dispatchID: dispatchID, commitID: commitID,
+                verifyOwner: verifyOwner, readEvidence: capturedEvidence, readJournal: { journal },
+                readDispatch: { dispatch }, readProfile: { shared }, readNative: { observed },
+                readRecord: { publicCommit }, insertIfAbsent: {
+                    publicCommit = $0; commitWrites += 1; return .inserted
+                }, write: { authorization in
+                    retainedAuthorization = authorization
+                    let pair = try authorization.consume()
+                    XCTAssertEqual(pair.baseline, profile)
+                    XCTAssertEqual(pair.candidate, candidate)
+                    XCTAssertNotNil(publicCommit)
+                    XCTAssertThrowsError(try authorization.consume())
+                    shared = pair.candidate
+                    profileWrites += 1
+                    if loseOwnerAfterWrite { ownerValid = false }
+                    if failAfterWrite { throw Interrupted.write }
+                })
+        }
+        XCTAssertThrowsError(try publish()) // old reservation cannot write
+        XCTAssertEqual(profileWrites, 0)
+        publicCommit = nil // independent clean fixture
+        XCTAssertThrowsError(try publish(failAfterWrite: true))
+        XCTAssertNotNil(publicCommit)
+        XCTAssertEqual(shared, candidate)
+        XCTAssertThrowsError(try retainedAuthorization?.consume())
+        XCTAssertThrowsError(try publish())
+        XCTAssertEqual(profileWrites, 1)
+        publicCommit = nil; shared = profile // independent owner-loss fixture
+        XCTAssertThrowsError(try publish(loseOwnerAfterWrite: true))
+        XCTAssertNotNil(publicCommit)
+        ownerValid = true
+        publicCommit = nil; shared = profile // independent successful fixture
+        try publish()
+        XCTAssertEqual(profileWrites, 3)
+        XCTAssertNotNil(publicCommit)
+        XCTAssertEqual(shared, candidate)
         XCTAssertEqual(try inspect(), .candidateBoth)
         var loads = 0
         let drift = try J.recover(verifyOwner: {}, readEvidence: capturedEvidence, readProfile: { shared },
