@@ -464,6 +464,49 @@ final class EnrollmentOwnerIntentPolicyTests: XCTestCase {
         XCTAssertNotNil(publicCommit)
         XCTAssertEqual(shared, candidate)
         XCTAssertEqual(try inspect(), .candidateBoth)
+        // Exact independent commitment recovery never replays the writer.
+        func recoverPublic(id: UUID? = nil, dispatchToUse: UUID? = nil,
+                           nativeRead: (() throws -> NativePreferenceCommitSnapshot?)? = nil)
+            throws -> J.Observation {
+            try C.recover(expected: expected, dispatchID: dispatchToUse ?? dispatchID, commitID: id ?? commitID,
+                verifyOwner: verifyOwner, readEvidence: capturedEvidence, readJournal: { journal },
+                readDispatch: { dispatch }, readProfile: { shared },
+                readNative: nativeRead ?? { observed }, readRecord: { publicCommit })
+        }
+        let exactCommit = publicCommit
+        let priorCommitWrites = commitWrites
+        XCTAssertEqual(try recoverPublic(), .candidateBoth)
+        XCTAssertThrowsError(try recoverPublic(id: UUID()))
+        XCTAssertThrowsError(try recoverPublic(dispatchToUse: UUID()))
+        XCTAssertThrowsError(try recoverPublic(id: dispatchID))
+        publicCommit = nil
+        XCTAssertThrowsError(try recoverPublic())
+        publicCommit = Data([0])
+        XCTAssertThrowsError(try recoverPublic())
+        publicCommit = exactCommit
+        shared = profile
+        XCTAssertEqual(try recoverPublic(), .nativeCandidateOnly)
+        observed = native(2, digest)
+        XCTAssertEqual(try recoverPublic(), .inconsistent)
+        shared = candidate
+        observed = native(4, historical.candidateDigest)
+        var recoveryLoads = 0
+        XCTAssertEqual(try recoverPublic(nativeRead: {
+            recoveryLoads += 1
+            return recoveryLoads == 1 ? observed : native(2, digest)
+        }), .inconsistent)
+        XCTAssertThrowsError(try recoverPublic(nativeRead: {
+            publicCommit = Data([0])
+            return observed
+        }))
+        publicCommit = exactCommit
+        ownerValid = false
+        XCTAssertThrowsError(try recoverPublic())
+        ownerValid = true
+        XCTAssertEqual(try recoverPublic(), .candidateBoth)
+        XCTAssertEqual(publicCommit, exactCommit)
+        XCTAssertEqual(commitWrites, priorCommitWrites)
+        XCTAssertEqual(profileWrites, 4)
         var loads = 0
         let drift = try J.recover(verifyOwner: {}, readEvidence: capturedEvidence, readProfile: { shared },
             readNative: { loads += 1; return loads == 1 ? observed : native(2, digest) },
