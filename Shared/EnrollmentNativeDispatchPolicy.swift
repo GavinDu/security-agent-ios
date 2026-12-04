@@ -285,4 +285,88 @@ enum EnrollmentPublicCommitReservationPolicy {
                 native: try readNative()) == .candidateBoth else { throw Failure.changedEvidence }
         try verifyOwner()
     }
+
+    /// Exact public commitment bytes only after candidate-both observation.
+    /// Freeze the persisted record across validation, not merely its digest.
+    /// This is historical evidence, not a remotely authorized completion.
+    static func candidateCommitBytes(expected: Expected, dispatchID: UUID, commitID: UUID,
+        verifyOwner: () throws -> Void, readEvidence: () throws -> Evidence,
+        readJournal: () throws -> Data?, readDispatch: () throws -> Data?,
+        readProfile: () throws -> ServerProfile?, readNative: () throws -> NativePreferenceCommitSnapshot?,
+        readRecord: () throws -> Data?) throws -> Data {
+        try verifyOwner()
+        guard let exact = try readRecord() else { throw Failure.conflictingReservation }
+        guard try recover(expected: expected, dispatchID: dispatchID, commitID: commitID,
+            verifyOwner: verifyOwner, readEvidence: readEvidence, readJournal: readJournal,
+            readDispatch: readDispatch, readProfile: readProfile, readNative: readNative,
+            readRecord: {
+                guard try readRecord() == exact else { throw Failure.conflictingReservation }
+                return exact
+            }) == .candidateBoth, try readRecord() == exact else { throw Failure.changedEvidence }
+        try verifyOwner()
+        guard try readRecord() == exact else { throw Failure.changedEvidence }
+        return exact
+    }
+}
+
+/// Persist a historical terminal observation after the independent native
+/// reload. Not proof of App Group fsync, current remote authorization or
+/// permission to delete any earlier marker, repair state or start VPN.
+enum EnrollmentTerminalObservationPolicy {
+    enum Failure: Error, Equatable { case invalidContext, changedEvidence, alreadyRecorded, missingRecord }
+    private struct Record: Codable {
+        let version: Int
+        let dispatchID: UUID
+        let commitID: UUID
+        let publicCommitDigest: Data
+    }
+
+    private static func canonical(dispatchID: UUID, commitID: UUID, commit: Data) throws -> Data {
+        let zero = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
+        guard dispatchID != zero, commitID != zero, dispatchID != commitID,
+              (1...4096).contains(commit.count) else { throw Failure.invalidContext }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(Record(version: 1, dispatchID: dispatchID, commitID: commitID,
+            publicCommitDigest: Data(SHA256.hash(data: commit))))
+    }
+
+    /// Caller holds both credential leases. The candidate reader MUST
+    /// revalidate the exact historical commitment and both current stores.
+    /// Duplicate and uncertain insertions are recovery-only.
+    static func reserve(dispatchID: UUID, commitID: UUID, verifyOwner: () throws -> Void,
+        readCandidateCommit: () throws -> Data, readRecord: () throws -> Data?,
+        insertIfAbsent: (Data) throws -> ImmutableIdentityInstaller.InsertResult) throws {
+        try verifyOwner()
+        let commit = try readCandidateCommit()
+        let bytes = try canonical(dispatchID: dispatchID, commitID: commitID, commit: commit)
+        if let existing = try readRecord() {
+            throw existing == bytes ? Failure.alreadyRecorded : Failure.changedEvidence
+        }
+        try verifyOwner()
+        guard try readCandidateCommit() == commit else { throw Failure.changedEvidence }
+        try verifyOwner()
+        let result = try insertIfAbsent(bytes)
+        try verifyOwner()
+        guard try readCandidateCommit() == commit, try readRecord() == bytes else { throw Failure.changedEvidence }
+        try verifyOwner()
+        guard try readRecord() == bytes else { throw Failure.changedEvidence }
+        guard result == .inserted else { throw Failure.alreadyRecorded }
+    }
+
+    /// Read-only restart observation with independently supplied exact
+    /// scope. Do not infer scope from the stored record or return a grant.
+    static func recover(dispatchID: UUID, commitID: UUID, verifyOwner: () throws -> Void,
+        readCandidateCommit: () throws -> Data, readRecord: () throws -> Data?) throws {
+        try verifyOwner()
+        guard let stored = try readRecord() else { throw Failure.missingRecord }
+        let commit = try readCandidateCommit()
+        guard try canonical(dispatchID: dispatchID, commitID: commitID, commit: commit) == stored else {
+            throw Failure.changedEvidence
+        }
+        try verifyOwner()
+        guard try readCandidateCommit() == commit, try readRecord() == stored else { throw Failure.changedEvidence }
+        try verifyOwner()
+        guard try readRecord() == stored else { throw Failure.changedEvidence }
+    }
 }
