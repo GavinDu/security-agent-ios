@@ -307,6 +307,54 @@ final class EnrollmentOwnerIntentPolicyTests: XCTestCase {
         journal = before
         observed = native(2, digest)
 
+        // Fresh preparation composes the actual signed-record policies,
+        // under one simulated owner scope, never reopens an interrupted chain.
+        let savedReservation = reservation, savedCustody = custody, savedNativeJournal = journal
+        var preparations: [String] = []
+        var validPreparationOwner = true
+        func prepareFresh(interruptBaseline: Bool = false, loseOwner: Bool = false) throws {
+            try EnrollmentFreshPreparationPolicy.prepare(verifyOwner: {
+                if !validPreparationOwner { throw Interrupted.write }
+            }, recordsAreAbsent: { reservation == nil && custody == nil && journal == nil },
+                reserveIntent: { try reserve(); preparations.append("intent") },
+                reserveBaseline: {
+                    try capture(interrupted: interruptBaseline)
+                    preparations.append("baseline")
+                    if loseOwner { validPreparationOwner = false }
+                }, reserveJournal: { try startJournal(); preparations.append("journal") },
+                verifyPrepared: {
+                    guard try inspect() == .baselineBoth else {
+                        throw EnrollmentFreshPreparationPolicy.Failure.changedEvidence
+                    }
+                    preparations.append("verified")
+                })
+        }
+        XCTAssertThrowsError(try prepareFresh()) // historical records never authorize a new dispatch
+        reservation = nil; custody = nil; journal = nil
+        validPreparationOwner = false
+        XCTAssertThrowsError(try prepareFresh())
+        XCTAssertNil(reservation)
+        XCTAssertNil(custody)
+        XCTAssertNil(journal)
+        XCTAssertTrue(preparations.isEmpty)
+        validPreparationOwner = true
+        XCTAssertThrowsError(try prepareFresh(interruptBaseline: true))
+        XCTAssertNotNil(reservation)
+        XCTAssertNotNil(custody)
+        XCTAssertNil(journal)
+        XCTAssertThrowsError(try prepareFresh())
+        XCTAssertEqual(preparations, ["intent"])
+        reservation = nil; custody = nil; journal = nil; preparations = []
+        XCTAssertThrowsError(try prepareFresh(loseOwner: true))
+        XCTAssertNil(journal)
+        XCTAssertEqual(preparations, ["intent", "baseline"])
+        validPreparationOwner = true
+        reservation = nil; custody = nil; journal = nil; preparations = []
+        try prepareFresh()
+        XCTAssertEqual(preparations, ["intent", "baseline", "journal", "verified"])
+        XCTAssertThrowsError(try prepareFresh())
+        reservation = savedReservation; custody = savedCustody; journal = savedNativeJournal
+
         typealias D = EnrollmentNativeDispatchPolicy
         let dispatchID = UUID()
         var dispatch: Data?
