@@ -179,7 +179,7 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         for token in ("io.commitProfile(", "io.start(", "SharedProfileStore.save("):
             self.assertNotIn(token, owner)
         for path in (ROOT / "ios").rglob("*.swift"):
-            if path.name != "EnrollmentNativeCallbackOwner.swift":
+            if path.name not in ("EnrollmentNativeCallbackOwner.swift", "EnrollmentPhaseCoordinator.swift"):
                 self.assertNotIn("EnrollmentNativeCallbackOwner(", path.read_text())
 
     def test_native_callback_owner_checks_monotonic_deadline_not_just_timer(self):
@@ -268,5 +268,17 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         for token in ("io.save(", "io.start(", "io.commitProfile(", "SecItemDelete(", "SharedProfileStore.save"):
             self.assertNotIn(token, owner)
         for path in (ROOT / "ios").rglob("*.swift"):
-            if path.name != "EnrollmentPublicCallbackOwner.swift":
+            if path.name not in ("EnrollmentPublicCallbackOwner.swift", "EnrollmentPhaseCoordinator.swift"):
                 self.assertNotIn("EnrollmentPublicCallbackOwner(", path.read_text())
+
+    def test_phase_coordinator_binds_lease_and_never_activates(self):
+        source = (ROOT / "ios/AgentApp/VPN/EnrollmentPhaseCoordinator.swift").read_text()
+        for token in ("claim.matches(scope.expected)", "try readFence() == scope",
+                      "now() < deadline", "try verify()", "stage == .native",
+                      "stage == .publicProfile", "cancelled = true"):
+            self.assertIn(token, source)
+        for token in ("SecItemDelete(", "SharedProfileStore.save", "io.start(", "startVPNTunnel("):
+            self.assertNotIn(token, source)
+        for path in (ROOT / "ios").rglob("*.swift"):
+            if path.name != "EnrollmentPhaseCoordinator.swift":
+                self.assertNotIn("EnrollmentPhaseCoordinator(", path.read_text())
