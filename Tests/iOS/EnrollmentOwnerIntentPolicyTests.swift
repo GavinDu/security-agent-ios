@@ -414,7 +414,8 @@ final class EnrollmentOwnerIntentPolicyTests: XCTestCase {
         // a replay of an existing reservation. Keep markers even on success.
         var profileWrites = 0
         var retainedAuthorization: C.WriteAuthorization?
-        func publish(failAfterWrite: Bool = false, loseOwnerAfterWrite: Bool = false) throws {
+        func publish(failAfterWrite: Bool = false, loseOwnerAfterWrite: Bool = false,
+                     ignoreCapability: Bool = false, nativeDrift: Bool = false) throws {
             try C.commit(expected: expected, dispatchID: dispatchID, commitID: commitID,
                 verifyOwner: verifyOwner, readEvidence: capturedEvidence, readJournal: { journal },
                 readDispatch: { dispatch }, readProfile: { shared }, readNative: { observed },
@@ -422,6 +423,7 @@ final class EnrollmentOwnerIntentPolicyTests: XCTestCase {
                     publicCommit = $0; commitWrites += 1; return .inserted
                 }, write: { authorization in
                     retainedAuthorization = authorization
+                    if ignoreCapability { return }
                     let pair = try authorization.consume()
                     XCTAssertEqual(pair.baseline, profile)
                     XCTAssertEqual(pair.candidate, candidate)
@@ -429,6 +431,7 @@ final class EnrollmentOwnerIntentPolicyTests: XCTestCase {
                     XCTAssertThrowsError(try authorization.consume())
                     shared = pair.candidate
                     profileWrites += 1
+                    if nativeDrift { observed = native(2, digest) }
                     if loseOwnerAfterWrite { ownerValid = false }
                     if failAfterWrite { throw Interrupted.write }
                 })
@@ -446,9 +449,18 @@ final class EnrollmentOwnerIntentPolicyTests: XCTestCase {
         XCTAssertThrowsError(try publish(loseOwnerAfterWrite: true))
         XCTAssertNotNil(publicCommit)
         ownerValid = true
+        publicCommit = nil; shared = profile // independent unused-capability fixture
+        XCTAssertThrowsError(try publish(ignoreCapability: true))
+        XCTAssertNotNil(publicCommit)
+        XCTAssertThrowsError(try retainedAuthorization?.consume())
+        XCTAssertEqual(profileWrites, 2)
+        publicCommit = nil; shared = profile // independent native drift fixture
+        XCTAssertThrowsError(try publish(nativeDrift: true))
+        XCTAssertNotNil(publicCommit)
+        observed = native(4, historical.candidateDigest)
         publicCommit = nil; shared = profile // independent successful fixture
         try publish()
-        XCTAssertEqual(profileWrites, 3)
+        XCTAssertEqual(profileWrites, 4)
         XCTAssertNotNil(publicCommit)
         XCTAssertEqual(shared, candidate)
         XCTAssertEqual(try inspect(), .candidateBoth)

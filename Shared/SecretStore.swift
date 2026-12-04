@@ -159,8 +159,7 @@ enum SharedKeychain {
         verifyOwner: @escaping () throws -> Void) throws -> EnrollmentPublicCommitSession {
         guard Thread.isMainThread else { throw AgentConfigurationError.preferenceRecoveryRequired }
         let deadline = ContinuousClock().now.advanced(by: .seconds(30))
-        let handles = try acquireCredentialMutationLease()
-        var attempted = false
+        var handles: [CredentialLifetimeLease]? = try acquireCredentialMutationLease()
         func checkOwner() throws {
             guard Thread.isMainThread, ContinuousClock().now < deadline,
                   SharedPreferenceWriteJournal.current.state == .clear else {
@@ -176,10 +175,14 @@ enum SharedKeychain {
         }
         try checkOwner()
         return EnrollmentPublicCommitSession(commit: { readNative in
-            defer { withExtendedLifetime(handles) {} }
+            guard Thread.isMainThread, let activeHandles = handles else {
+                throw AgentConfigurationError.preferenceRecoveryRequired
+            }
+            // Consume the scope before invoking any external owner callback.
+            // Retaining or copying an exhausted session cannot retain locks.
+            handles = nil
+            defer { withExtendedLifetime(activeHandles) {} }
             try checkOwner()
-            guard !attempted else { throw AgentConfigurationError.preferenceRecoveryRequired }
-            attempted = true
             try EnrollmentPublicCommitReservationPolicy.commit(expected: expected, dispatchID: dispatchID,
                 commitID: commitID, verifyOwner: checkOwner, readEvidence: {
                     try recoverActivationBaselineUnderLease(expected: expected, generation: generation,

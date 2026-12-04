@@ -127,6 +127,7 @@ enum EnrollmentPublicCommitReservationPolicy {
             available = false
             return (baseline, candidate)
         }
+        fileprivate var wasConsumed: Bool { !available }
         fileprivate func invalidate() { available = false }
     }
 
@@ -220,15 +221,21 @@ enum EnrollmentPublicCommitReservationPolicy {
         }
         try verifyOwner()
         let authorization = WriteAuthorization(baseline: baseline, candidate: candidate)
-        defer { authorization.invalidate() }
-        try write(authorization)
+        do {
+            defer { authorization.invalidate() }
+            try write(authorization)
+            guard authorization.wasConsumed else { throw Failure.changedEvidence }
+        }
         try verifyOwner()
         guard try dispatchBytes() == dispatch, try readRecord() == bytes,
               try readProfile() == candidate,
               EnrollmentNativeActivationJournalPolicy.observe(evidence, profile: candidate,
                 native: try readNative()) == .candidateBoth else { throw Failure.changedEvidence }
         try verifyOwner()
-        guard try readRecord() == bytes, try readProfile() == candidate else { throw Failure.changedEvidence }
+        guard try dispatchBytes() == dispatch, try readRecord() == bytes,
+              try readProfile() == candidate,
+              EnrollmentNativeActivationJournalPolicy.observe(evidence, profile: candidate,
+                native: try readNative()) == .candidateBoth else { throw Failure.changedEvidence }
         try verifyOwner()
     }
 }

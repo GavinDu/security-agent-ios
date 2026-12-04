@@ -217,11 +217,12 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
     def test_public_commit_writer_requires_scoped_capability_and_retains_markers(self):
         source = (ROOT / "Shared/SecretStore.swift").read_text()
         writer = source.split("static func makeEnrollmentPublicCommitSession", 1)[1].split("static func reserveEnrollmentPublicCommit", 1)[0]
-        for token in ("acquireCredentialMutationLease()", "withExtendedLifetime(handles)", "guard !attempted",
+        for token in ("acquireCredentialMutationLease()", "withExtendedLifetime(activeHandles)", "handles = nil",
                       "ContinuousClock().now < deadline", "EnrollmentPublicCommitReservationPolicy.commit(",
                       "SharedProfileStore.saveEnrollmentCandidate(", "SecItemAdd("):
             self.assertIn(token, writer)
         self.assertLess(writer.index("acquireCredentialMutationLease()"), writer.index("return EnrollmentPublicCommitSession"))
+        self.assertLess(writer.index("handles = nil"), writer.index("try EnrollmentPublicCommitReservationPolicy.commit("))
         for token in ("SecItemDelete(", "SecItemUpdate(", "startVPNTunnel("):
             self.assertNotIn(token, writer)
         store = (ROOT / "Shared/AgentConfig.swift").read_text()
