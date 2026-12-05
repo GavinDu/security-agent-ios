@@ -88,6 +88,7 @@ class MacPeerAllocationBoundaryTests(unittest.TestCase):
         owner_path = ROOT / "ios/AgentApp/VPN/EnrollmentNativeCallbackOwner.swift"
         public_owner_path = ROOT / "ios/AgentApp/VPN/EnrollmentPublicCallbackOwner.swift"
         coordinator_path = ROOT / "ios/AgentApp/VPN/EnrollmentPhaseCoordinator.swift"
+        terminal_owner_path = ROOT / "ios/AgentApp/VPN/EnrollmentTerminalCallbackOwner.swift"
         for path in (ROOT / "ios").rglob("*.swift"):
             source = path.read_text()
             if path == owner_path:
@@ -110,6 +111,18 @@ class MacPeerAllocationBoundaryTests(unittest.TestCase):
                               "makeEnrollmentNativeWriteSession(", "io.save(", "io.commitProfile(", "io.start(",
                               "SharedProfileStore.save", "startVPNTunnel("):
                     self.assertNotIn(token, source)
+            elif path == terminal_owner_path:
+                # Read-only owner may name the independently supplied expected
+                # context, but cannot parse receipts, acquire claims or write.
+                self.assertEqual(source.count("MacEnrollmentAddressReceipt.Expected"), 1)
+                self.assertIn("SharedKeychain.makeEnrollmentTerminalReadSession(expected:", source)
+                self.assertIn("try session.inspect(", source)
+                source = source.replace("MacEnrollmentAddressReceipt.Expected", "")
+                for token in ("VerifiedEnrollmentReceiptPolicy.verify(", "VerifiedEnrollmentReceiptPolicy.claim(",
+                              "makeEnrollmentNativeWriteSession(", "makeEnrollmentPublicCommitSession(",
+                              "io.save(", "io.commitProfile(", "io.start(", "SharedProfileStore.save",
+                              "startVPNTunnel(", "SecItemAdd(", "SecItemUpdate(", "SecItemDelete("):
+                    self.assertNotIn(token, source)
             elif path == coordinator_path:
                 self.assertEqual(source.count("MacEnrollmentAddressReceipt.Expected"), 1)
                 self.assertIn("claim.matches(scope.expected)", source)
@@ -126,6 +139,9 @@ class MacPeerAllocationBoundaryTests(unittest.TestCase):
                 self.assertNotIn("makeEnrollmentPublicCommitSession(", source)
                 self.assertNotIn("EnrollmentNativeCallbackOwner(", source)
                 self.assertNotIn("EnrollmentPublicCallbackOwner(", source)
+            if path != terminal_owner_path:
+                self.assertNotIn("makeEnrollmentTerminalReadSession(", source)
+                self.assertNotIn("EnrollmentTerminalCallbackOwner(", source)
             self.assertNotIn("MacEnrollmentAddressReceipt", source)
         self.assertIn("Committed enrollment public receipt and exact request context passed", SWIFT)
         self.assertIn("testEnrollmentRecoveryNeverIssuesReceiptWithoutOriginalRequestBinding", NATIVE)

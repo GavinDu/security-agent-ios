@@ -354,10 +354,25 @@ enum EnrollmentTerminalObservationPolicy {
         guard result == .inserted else { throw Failure.alreadyRecorded }
     }
 
+    /// A historical observation can only be constructed after exact
+    /// record recovery. It is public evidence, NOT a live lease or grant.
+    struct VerifiedObservation: Equatable, Sendable {
+        let dispatchID: UUID
+        let commitID: UUID
+        let observationDigest: Data
+
+        fileprivate init(dispatchID: UUID, commitID: UUID, exactRecord: Data) {
+            self.dispatchID = dispatchID
+            self.commitID = commitID
+            self.observationDigest = Data(SHA256.hash(data: exactRecord))
+        }
+    }
+
     /// Read-only restart observation with independently supplied exact
     /// scope. Do not infer scope from the stored record or return a grant.
+    @discardableResult
     static func recover(dispatchID: UUID, commitID: UUID, verifyOwner: () throws -> Void,
-        readCandidateCommit: () throws -> Data, readRecord: () throws -> Data?) throws {
+        readCandidateCommit: () throws -> Data, readRecord: () throws -> Data?) throws -> VerifiedObservation {
         try verifyOwner()
         guard let stored = try readRecord() else { throw Failure.missingRecord }
         let commit = try readCandidateCommit()
@@ -368,5 +383,23 @@ enum EnrollmentTerminalObservationPolicy {
         guard try readCandidateCommit() == commit, try readRecord() == stored else { throw Failure.changedEvidence }
         try verifyOwner()
         guard try readRecord() == stored else { throw Failure.changedEvidence }
+        try verifyOwner()
+        return VerifiedObservation(dispatchID: dispatchID, commitID: commitID, exactRecord: stored)
+    }
+
+    /// Synchronous evidence inspection only. The real caller must hold
+    /// both cooperative credential leases across this entire operation.
+    /// Re-read exact native/public/Keychain evidence after inspection.
+    /// No I/O dispatch, asynchronous continuation or activation authority.
+    static func inspectUnderCustody(verifyOwner: () throws -> Void,
+        readObservation: () throws -> VerifiedObservation,
+        inspect: (VerifiedObservation) throws -> Void) throws {
+        try verifyOwner()
+        let initial = try readObservation()
+        try verifyOwner()
+        try inspect(initial)
+        try verifyOwner()
+        guard try readObservation() == initial else { throw Failure.changedEvidence }
+        try verifyOwner()
     }
 }

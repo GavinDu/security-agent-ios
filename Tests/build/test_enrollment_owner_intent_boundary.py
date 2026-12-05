@@ -320,6 +320,12 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
             for token in ("SecItemDelete(", "SecItemUpdate(", "SharedProfileStore.save", "startVPNTunnel("):
                 self.assertNotIn(token, body)
         self.assertNotIn("SecItemAdd(", recovery)
+        self.assertIn("EnrollmentTerminalObservationPolicy.VerifiedObservation", recovery)
+        self.assertIn("EnrollmentTerminalObservationPolicy.inspectUnderCustody(", recovery)
+        self.assertLess(recovery.index("acquireCredentialMutationLease()"),
+                        recovery.index("inspectUnderCustody("))
+        self.assertIn("withExtendedLifetime(lease)", recovery)
+        self.assertLess(recovery.index("handles = nil"), recovery.index("inspectUnderCustody("))
         gate = source.split("static func requireCredentialStartupClear", 1)[1].split("private static func pskStageExists", 1)[0]
         self.assertIn("rotationRecordExists(enrollmentTerminalObservationAccount)", gate)
         policy = (ROOT / "Shared/EnrollmentNativeDispatchPolicy.swift").read_text()
@@ -330,5 +336,19 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         self.assertIn("SHA256.hash(data: commit)", terminal)
         self.assertIn("guard result == .inserted", terminal)
         self.assertIn("try readCandidateCommit() == commit", terminal)
+        self.assertIn("fileprivate init(dispatchID:", terminal)
+        self.assertIn("SHA256.hash(data: exactRecord)", terminal)
+        inspect = terminal.split("static func inspectUnderCustody", 1)[1]
+        self.assertLess(inspect.index("let initial = try readObservation()"), inspect.index("try inspect(initial)"))
+        self.assertLess(inspect.index("try inspect(initial)"), inspect.index("try readObservation() == initial"))
+        owner = (ROOT / "ios/AgentApp/VPN/EnrollmentTerminalCallbackOwner.swift").read_text()
+        self.assertLess(owner.index("session = try makeSession()"), owner.index("io.loadAll"))
+        for token in ("NativeVPNManagerInventory.select", "io.status(manager) == .disconnected",
+                      "now() < deadline", "try session.inspect", "stage == .waiting", "session = nil"):
+            self.assertIn(token, owner)
+        for token in ("io.save(", "io.start(", "SecItemDelete(", "SharedProfileStore.save"):
+            self.assertNotIn(token, owner)
         for path in (ROOT / "ios").rglob("*.swift"):
             self.assertNotIn("recoverEnrollmentTerminalObservation(", path.read_text())
+            if path.name != "EnrollmentTerminalCallbackOwner.swift":
+                self.assertNotIn("makeEnrollmentTerminalReadSession(", path.read_text())

@@ -369,17 +369,29 @@ enum SharedKeychain {
             readRecord: { try readDeviceOnlyEnrollmentPin(enrollmentPublicCommitAccount) })
     }
 
-    /// Historical terminal record validation under both leases and clear
-    /// OS journal. No write, restart durability assertion or activation.
+    /// Historical terminal record validation. Synchronous callers already
+    /// supply the native snapshot reader; asynchronous native owners should
+    /// acquire the session before requesting a fresh OS inventory.
     static func recoverEnrollmentTerminalObservation(expected: MacEnrollmentAddressReceipt.Expected,
         generation: UUID, baselineDigest: String, dispatchID: UUID, commitID: UUID,
-        verifyOwner: () throws -> Void, readNative: () throws -> NativePreferenceCommitSnapshot?) throws {
+        verifyOwner: @escaping () throws -> Void, readNative: @escaping () throws -> NativePreferenceCommitSnapshot?,
+        inspect: @escaping (EnrollmentTerminalObservationPolicy.VerifiedObservation) throws -> Void = { _ in }) throws {
+        let session = try makeEnrollmentTerminalReadSession(expected: expected, generation: generation,
+            baselineDigest: baselineDigest, dispatchID: dispatchID, commitID: commitID, verifyOwner: verifyOwner)
+        try session.inspect(readNative, inspect)
+    }
+
+    /// Acquire both descriptor leases BEFORE independent native inventory.
+    /// One-shot synchronous inspection; no network dispatch or OS write.
+    /// Any copied observation is historical evidence, not a live capability.
+    static func makeEnrollmentTerminalReadSession(expected: MacEnrollmentAddressReceipt.Expected,
+        generation: UUID, baselineDigest: String, dispatchID: UUID, commitID: UUID,
+        verifyOwner: @escaping () throws -> Void) throws -> EnrollmentTerminalReadSession {
         guard Thread.isMainThread else { throw AgentConfigurationError.preferenceRecoveryRequired }
-        let lease = try acquireCredentialMutationLease()
-        defer { withExtendedLifetime(lease) {} }
+        var handles: [CredentialLifetimeLease]? = try acquireCredentialMutationLease()
         func check() throws {
             try Task.checkCancellation()
-            guard SharedPreferenceWriteJournal.current.state == .clear else {
+            guard Thread.isMainThread, SharedPreferenceWriteJournal.current.state == .clear else {
                 throw AgentConfigurationError.preferenceRecoveryRequired
             }
             try verifyOwner()
@@ -388,17 +400,29 @@ enum SharedKeychain {
                 throw AgentConfigurationError.preferenceRecoveryRequired
             }
         }
-        try EnrollmentTerminalObservationPolicy.recover(dispatchID: dispatchID, commitID: commitID,
-            verifyOwner: check, readCandidateCommit: {
-                try EnrollmentPublicCommitReservationPolicy.candidateCommitBytes(expected: expected,
-                    dispatchID: dispatchID, commitID: commitID, verifyOwner: check, readEvidence: {
-                        try recoverActivationBaselineUnderLease(expected: expected, generation: generation,
-                            baselineDigest: baselineDigest)
-                    }, readJournal: { try readDeviceOnlyEnrollmentPin(enrollmentNativeJournalAccount) },
-                    readDispatch: { try readDeviceOnlyEnrollmentPin(enrollmentNativeDispatchAccount) },
-                    readProfile: { SharedProfileStore.load() }, readNative: readNative,
-                    readRecord: { try readDeviceOnlyEnrollmentPin(enrollmentPublicCommitAccount) })
-            }, readRecord: { try readDeviceOnlyEnrollmentPin(enrollmentTerminalObservationAccount) })
+        try check()
+        return .init(inspect: { readNative, inspect in
+            guard Thread.isMainThread, let lease = handles else {
+                throw AgentConfigurationError.preferenceRecoveryRequired
+            }
+            handles = nil
+            defer { withExtendedLifetime(lease) {} }
+            func readObservation() throws -> EnrollmentTerminalObservationPolicy.VerifiedObservation {
+                try EnrollmentTerminalObservationPolicy.recover(dispatchID: dispatchID, commitID: commitID,
+                    verifyOwner: check, readCandidateCommit: {
+                        try EnrollmentPublicCommitReservationPolicy.candidateCommitBytes(expected: expected,
+                            dispatchID: dispatchID, commitID: commitID, verifyOwner: check, readEvidence: {
+                                try recoverActivationBaselineUnderLease(expected: expected, generation: generation,
+                                    baselineDigest: baselineDigest)
+                            }, readJournal: { try readDeviceOnlyEnrollmentPin(enrollmentNativeJournalAccount) },
+                            readDispatch: { try readDeviceOnlyEnrollmentPin(enrollmentNativeDispatchAccount) },
+                            readProfile: { SharedProfileStore.load() }, readNative: readNative,
+                            readRecord: { try readDeviceOnlyEnrollmentPin(enrollmentPublicCommitAccount) })
+                    }, readRecord: { try readDeviceOnlyEnrollmentPin(enrollmentTerminalObservationAccount) })
+            }
+            try EnrollmentTerminalObservationPolicy.inspectUnderCustody(verifyOwner: check,
+                readObservation: readObservation, inspect: inspect)
+        })
     }
 
     /// Trusted future owner only. Reserve public commitment under both leases

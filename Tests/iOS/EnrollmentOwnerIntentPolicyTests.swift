@@ -574,7 +574,8 @@ final class EnrollmentOwnerIntentPolicyTests: XCTestCase {
                     return .inserted
                 })
         }
-        func recoverTerminal(id: UUID? = nil) throws {
+        @discardableResult
+        func recoverTerminal(id: UUID? = nil) throws -> T.VerifiedObservation {
             try T.recover(dispatchID: dispatchID, commitID: id ?? commitID, verifyOwner: verifyOwner,
                 readCandidateCommit: candidateCommit, readRecord: { terminal })
         }
@@ -601,6 +602,29 @@ final class EnrollmentOwnerIntentPolicyTests: XCTestCase {
         try recoverTerminal()
         XCTAssertThrowsError(try recoverTerminal(id: UUID()))
         let exactTerminal = terminal
+        let exactObservation = try recoverTerminal()
+        XCTAssertEqual(exactObservation.dispatchID, dispatchID)
+        XCTAssertEqual(exactObservation.commitID, commitID)
+        XCTAssertEqual(exactObservation.observationDigest, Data(SHA256.hash(data: try XCTUnwrap(exactTerminal))))
+        var inspections = 0
+        func inspectTerminal(_ body: (T.VerifiedObservation) throws -> Void) throws {
+            try T.inspectUnderCustody(verifyOwner: verifyOwner,
+                readObservation: { try recoverTerminal() }, inspect: body)
+        }
+        try inspectTerminal { value in
+            inspections += 1
+            XCTAssertEqual(value, exactObservation)
+        }
+        XCTAssertEqual(inspections, 1)
+        XCTAssertThrowsError(try inspectTerminal { _ in shared = profile })
+        shared = candidate
+        XCTAssertThrowsError(try inspectTerminal { _ in terminal = Data([0]) })
+        terminal = exactTerminal
+        XCTAssertThrowsError(try inspectTerminal { _ in ownerValid = false })
+        ownerValid = true
+        XCTAssertThrowsError(try inspectTerminal { _ in throw Interrupted.write })
+        XCTAssertEqual(try recoverTerminal(), exactObservation)
+        XCTAssertEqual(terminalWrites, 3)
         terminal = Data([0])
         XCTAssertThrowsError(try recoverTerminal())
         terminal = exactTerminal
