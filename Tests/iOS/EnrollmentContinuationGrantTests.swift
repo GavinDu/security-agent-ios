@@ -263,4 +263,77 @@ final class EnrollmentContinuationGrantTests: XCTestCase {
         } catch { XCTAssertEqual(error as? Policy.Failure, .spent) }
     }
 
+
+    private func recoveredObservation() throws -> EnrollmentTerminalObservationPolicy.VerifiedObservation {
+        let dispatch = UUID(), commit = UUID(), bytes = Data([1, 2, 3])
+        var record: Data?
+        try EnrollmentTerminalObservationPolicy.reserve(dispatchID: dispatch, commitID: commit,
+            verifyOwner: {}, readCandidateCommit: { bytes }, readRecord: { record },
+            insertIfAbsent: { record = $0; return .inserted })
+        return try EnrollmentTerminalObservationPolicy.recover(dispatchID: dispatch, commitID: commit,
+            verifyOwner: {}, readCandidateCommit: { bytes }, readRecord: { record })
+    }
+
+    @MainActor
+    func testTransferredTerminalProofWaitsForCustodyCompletion() async throws {
+        let signer = Curve25519.Signing.PrivateKey(), exporter = SymmetricKey(size: .bits256)
+        let pin = signer.publicKey.rawRepresentation, observation = try recoveredObservation()
+        let commitment = Policy.TerminalCommitment(dispatchID: observation.dispatchID, commitID: observation.commitID,
+            observationDigest: observation.observationDigest)
+        let session = try Policy.ClientSession(expected: expected(), generation: UUID(),
+            independentlyPinnedSigner: pin, authenticatedExporter: exporter)
+        let context = await session.context, lease = UUID()
+        let grantBytes = try wire(context, signer: signer, exporter: exporter, lease: lease)
+        let grant = try await session.verify(grantBytes, readPersistedPin: { pin })
+        let preparation = try await session.transferTerminalPreparation(expected: commitment)
+        try preparation.prepare(observation: observation, readPersistedPin: { pin }, verifyOwner: {})
+        var result: Result<Data, Error>?
+        EnrollmentTerminalCallbackOwner.completeProof(preparation: preparation, result: .success(()),
+            verifyOwner: {}, completed: { result = $0 })
+        let proof = try XCTUnwrap(result).get()
+        let verifier = try Policy.TerminalVerifier(context: context, exactIssuedGrant: grantBytes,
+            expectedLease: lease, expectedChallenge: grant.serverChallenge,
+            authenticatedExporter: exporter, ownerDeadline: grant.deadline)
+        try await verifier.verify(proof, expected: commitment, readExpectedCommitment: { commitment }, verifyOwner: {})
+        XCTAssertThrowsError(try preparation.takePrepared())
+        do { _ = try await session.transferTerminalPreparation(expected: commitment); XCTFail("transfer replay") }
+        catch { XCTAssertEqual(error as? Policy.Failure, .spent) }
+    }
+
+    @MainActor
+    func testTransferredProofDiscardedOnFailureAbandonOrWrongObservation() async throws {
+        let signer = Curve25519.Signing.PrivateKey(), exporter = SymmetricKey(size: .bits256)
+        let pin = signer.publicKey.rawRepresentation, observation = try recoveredObservation()
+        let commitment = Policy.TerminalCommitment(dispatchID: observation.dispatchID, commitID: observation.commitID,
+            observationDigest: observation.observationDigest)
+        for mode in 0..<5 {
+            let session = try Policy.ClientSession(expected: expected(), generation: UUID(),
+                independentlyPinnedSigner: pin, authenticatedExporter: exporter)
+            let context = await session.context
+            let grantBytes = try wire(context, signer: signer, exporter: exporter)
+            _ = try await session.verify(grantBytes, readPersistedPin: { pin })
+            let preparation = try await session.transferTerminalPreparation(expected: commitment)
+            if mode == 0 {
+                XCTAssertThrowsError(try preparation.prepare(observation: try recoveredObservation(),
+                    readPersistedPin: { pin }, verifyOwner: {}))
+            } else if mode == 1 {
+                XCTAssertThrowsError(try preparation.prepare(observation: observation,
+                    readPersistedPin: { Data(repeating: 1, count: 32) }, verifyOwner: {}))
+            } else {
+                try preparation.prepare(observation: observation, readPersistedPin: { pin }, verifyOwner: {})
+                if mode == 2 { await session.abandon() }
+                if mode == 3 {
+                    do { _ = try await session.verify(grantBytes, readPersistedPin: { pin }); XCTFail("duplicate grant") }
+                    catch { XCTAssertEqual(error as? Policy.Failure, .spent) }
+                }
+            }
+            var result: Result<Data, Error>?
+            EnrollmentTerminalCallbackOwner.completeProof(preparation: preparation,
+                result: mode == 4 ? .failure(CancellationError()) : .success(()),
+                verifyOwner: {}, completed: { result = $0 })
+            XCTAssertThrowsError(try XCTUnwrap(result).get())
+            XCTAssertThrowsError(try preparation.takePrepared())
+        }
+    }
+
 }
