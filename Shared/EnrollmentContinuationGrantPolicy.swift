@@ -8,6 +8,7 @@ import CryptoKit
 enum EnrollmentContinuationGrantPolicy {
     enum Failure: Error, Equatable {
         case invalidContext, invalidGrant, invalidSignature, invalidChannel, pinChanged, spent, expired
+        case invalidTerminal, changedCommitment
     }
 
     struct Context: Equatable, Sendable {
@@ -55,6 +56,127 @@ enum EnrollmentContinuationGrantPolicy {
             receipt: VerifiedEnrollmentReceiptPolicy.Verified, transcriptDigest: Data) {
             self.leaseID = leaseID; self.serverChallenge = serverChallenge; self.deadline = deadline
             self.receipt = receipt; self.transcriptDigest = transcriptDigest
+        }
+    }
+
+    /// Public commitment coordinates. The digest is SHA-256 of exact
+    /// durable terminal-observation bytes, not a caller's success flag.
+    /// Both sides must establish these independently through trusted
+    /// custody/commitment evidence before using the terminal primitive.
+    struct TerminalCommitment: Equatable, Sendable {
+        let dispatchID: UUID
+        let commitID: UUID
+        let observationDigest: Data
+
+        fileprivate var valid: Bool {
+            let zero = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
+            return dispatchID != zero && commitID != zero && dispatchID != commitID &&
+                observationDigest.count == 32 && observationDigest.contains(where: { $0 != 0 })
+        }
+    }
+
+    private struct Terminal: Codable {
+        let version: Int
+        let transcriptDigest: Data
+        let leaseID: UUID
+        let challenge: Data
+        let dispatchID: UUID
+        let commitID: UUID
+        let observationDigest: Data
+    }
+
+    private struct TerminalWire: Codable {
+        let version: Int
+        let assertion: Data
+        let proof: Data
+    }
+
+    private static func terminalKey(_ channel: SymmetricKey, transcript: Data) -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(inputKeyMaterial: channel, salt: transcript,
+            info: Data("security-agent/enrollment-continuation/terminal-key/v1\u{0}".utf8),
+            outputByteCount: 32)
+    }
+
+    private static func terminalMessage(_ assertion: Data) -> Data {
+        Data("security-agent/enrollment-continuation/client-terminal/v1\u{0}".utf8) + assertion
+    }
+
+    private static func terminalBytes(transcript: Data, lease: UUID, challenge: Data,
+        commitment: TerminalCommitment) throws -> Data {
+        guard commitment.valid else { throw Failure.invalidTerminal }
+        return try encode(Terminal(version: 1, transcriptDigest: transcript, leaseID: lease,
+            challenge: challenge, dispatchID: commitment.dispatchID, commitID: commitment.commitID,
+            observationDigest: commitment.observationDigest), limit: 2048)
+    }
+
+    /// Mac-side one-shot terminal verifier. Exact issued bytes and lease
+    /// scope MUST come from the actual retained Rust owner, not the SACA
+    /// payload. This verifies channel possession and the exact commitment
+    /// assertion; it cannot independently attest iOS storage or authorize
+    /// activation. A durable replay fence and current authoritative roster
+    /// still belong to the production owner.
+    actor TerminalVerifier {
+        private let key: SymmetricKey
+        private let transcript: Data
+        private let lease: UUID
+        private let challenge: Data
+        private let deadline: ContinuousClock.Instant
+        private let now: @Sendable () -> ContinuousClock.Instant
+        private var spent = false
+
+        init(context: Context, exactIssuedGrant: Data, expectedLease: UUID, expectedChallenge: Data,
+            authenticatedExporter: SymmetricKey, ownerDeadline: ContinuousClock.Instant,
+            now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock().now }) throws {
+            guard now() < ownerDeadline, (1...8192).contains(exactIssuedGrant.count),
+                  let wire = try? JSONDecoder().decode(Wire.self, from: exactIssuedGrant), wire.version == 1,
+                  try encode(wire, limit: 8192) == exactIssuedGrant,
+                  (1...2048).contains(wire.grant.count), wire.signature.count == 64,
+                  wire.receiptSignature.count == 64, wire.channelProof.count == 32,
+                  let grant = try? JSONDecoder().decode(Grant.self, from: wire.grant),
+                  try encode(grant, limit: 2048) == wire.grant,
+                  try validGrant(grant, context: context, receipt: wire.receipt),
+                  grant.leaseID == expectedLease, grant.serverChallenge == expectedChallenge
+                else { throw Failure.invalidGrant }
+            let channel = try channelKey(authenticatedExporter, context: context)
+            guard HMAC<SHA256>.isValidAuthenticationCode(wire.channelProof,
+                authenticating: proofMessage(grant: wire.grant, signature: wire.signature,
+                    receiptSignature: wire.receiptSignature), using: channel) else { throw Failure.invalidChannel }
+            let transcript = digest(exactIssuedGrant)
+            self.transcript = transcript
+            key = terminalKey(channel, transcript: transcript)
+            lease = expectedLease
+            challenge = expectedChallenge
+            deadline = ownerDeadline
+            self.now = now
+        }
+
+        func verify(_ bytes: Data, expected: TerminalCommitment,
+            readExpectedCommitment: () throws -> TerminalCommitment,
+            verifyOwner: () throws -> Void) throws {
+            guard !spent else { throw Failure.spent }
+            spent = true
+            try check()
+            try verifyOwner()
+            guard try readExpectedCommitment() == expected else { throw Failure.changedCommitment }
+            let exact = try terminalBytes(transcript: transcript, lease: lease, challenge: challenge,
+                commitment: expected)
+            guard (1...8192).contains(bytes.count),
+                  let wire = try? JSONDecoder().decode(TerminalWire.self, from: bytes), wire.version == 1,
+                  try encode(wire, limit: 8192) == bytes,
+                  wire.assertion == exact, wire.proof.count == 32,
+                  HMAC<SHA256>.isValidAuthenticationCode(wire.proof,
+                      authenticating: terminalMessage(exact), using: key)
+                else { throw Failure.invalidTerminal }
+            try verifyOwner()
+            guard try readExpectedCommitment() == expected else { throw Failure.changedCommitment }
+            try verifyOwner()
+            try check()
+        }
+
+        func abandon() { spent = true }
+
+        private func check() throws {
+            guard now() < deadline, !Task.isCancelled else { throw Failure.expired }
         }
     }
 
@@ -133,6 +255,7 @@ enum EnrollmentContinuationGrantPolicy {
         private let deadline: ContinuousClock.Instant
         private let now: @Sendable () -> ContinuousClock.Instant
         private var spent = false
+        private var terminalGrant: VerifiedGrant?
 
         init(expected: MacEnrollmentAddressReceipt.Expected, generation: UUID,
             independentlyPinnedSigner: Data, authenticatedExporter: SymmetricKey,
@@ -156,7 +279,7 @@ enum EnrollmentContinuationGrantPolicy {
             deadline = start.advanced(by: .seconds(30))
         }
 
-        func abandon() { spent = true }
+        func abandon() { spent = true; terminalGrant = nil }
 
         func verify(_ bytes: Data, readPersistedPin: () throws -> Data) throws -> VerifiedGrant {
             guard !spent else { throw Failure.spent }
@@ -184,8 +307,40 @@ enum EnrollmentContinuationGrantPolicy {
             let effective = min(deadline, started.advanced(by: .milliseconds(Int64(grant.lifetimeMilliseconds))))
             guard try readPersistedPin() == pin else { throw Failure.pinChanged }
             try check(effective)
-            return VerifiedGrant(leaseID: grant.leaseID, serverChallenge: grant.serverChallenge,
+            let verified = VerifiedGrant(leaseID: grant.leaseID, serverChallenge: grant.serverChallenge,
                 deadline: effective, receipt: receipt, transcriptDigest: digest(bytes))
+            terminalGrant = verified
+            return verified
+        }
+
+        /// One shot after verified SACG, under the original deadline. The
+        /// trusted local reader must freshly verify the exact durable terminal
+        /// observation and native/public stores under retained custody.
+        /// No network dispatch, activation, or local marker retirement here.
+        func terminalAcknowledgment(expected: TerminalCommitment,
+            readCommitment: () throws -> TerminalCommitment,
+            readPersistedPin: () throws -> Data,
+            verifyOwner: () throws -> Void) throws -> Data {
+            guard let grant = terminalGrant else {
+                spent = true
+                throw Failure.spent
+            }
+            terminalGrant = nil
+            try check(grant.deadline)
+            try verifyOwner()
+            guard try readPersistedPin() == pin else { throw Failure.pinChanged }
+            guard try readCommitment() == expected else { throw Failure.changedCommitment }
+            let assertion = try terminalBytes(transcript: grant.transcriptDigest,
+                lease: grant.leaseID, challenge: grant.serverChallenge, commitment: expected)
+            let proof = Data(HMAC<SHA256>.authenticationCode(for: terminalMessage(assertion),
+                using: terminalKey(key, transcript: grant.transcriptDigest)))
+            let bytes = try encode(TerminalWire(version: 1, assertion: assertion, proof: proof), limit: 8192)
+            try verifyOwner()
+            guard try readCommitment() == expected else { throw Failure.changedCommitment }
+            guard try readPersistedPin() == pin else { throw Failure.pinChanged }
+            try verifyOwner()
+            try check(grant.deadline)
+            return bytes
         }
 
         private func check(_ limit: ContinuousClock.Instant) throws {
