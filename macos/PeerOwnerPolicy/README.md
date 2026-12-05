@@ -115,3 +115,9 @@ readback must quarantine. Run on a bounded worker, not Swift MainActor. The
 backend must independently authenticate signer custody, generate canonical
 signed bytes and verify both signatures and exact nonce; structural checks
 alone are not cryptographic evidence. No live enrollment or Go added.
+
+## Duplex enrollment continuation (SAPC)
+
+Separate from one-shot SAPF/EOF, this owner-policy service admits an exact locally approved SAPC frame, retaining the same Unix connection and exclusive in-process gate through a length-bounded SACG signed grant and SACA terminal acknowledgment (exact EOF required after acknowledgment). The 30-second maximum approval lifetime is absolute; each initial read/grant write is additionally bounded by five seconds. No socket or lease escapes the service. A missing/invalid terminal proof, deadline, drift, I/O error or panic after acquisition quarantines the owner. A normal EOF is NOT proof of successful remote settlement to the client.
+
+Wire shape: SAPC uses the same fixed public fields as SAPF with distinct magic. SACG and SACA each use four ASCII magic bytes, four-byte big-endian payload length, then 1–8192 opaque bytes. The trusted backend must independently authenticate the remote client, mint unpredictable unique lease IDs with durable replay protection, issue an authenticated grant binding the full SAPC context, lease ID, signer, daemon generation, roster, lifetime and unpredictable server challenge, and verify the authenticated terminal assertion against exact issued bytes and independent durable evidence. It must also hold actual cross-process exclusion, bound callbacks, and reconcile after restart. The crate provides no production backend, iOS client, or BoringTun peer mutation. Do not use a fixture backend as authority. No live deployment or marker retirement.
