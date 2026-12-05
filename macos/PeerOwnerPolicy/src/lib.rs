@@ -3,8 +3,8 @@
 
 //! Pure Rust administrative request/plan validation for the future private
 //! BoringTun macOS owner. Includes bounded connected-stream ingress and
-//! macOS peer credential checks; no listener, secrets, durable journal or
-//! live peer mutation. A decoded request is
+//! macOS peer credential checks and a write-once settlement ledger primitive;
+//! no listener, secrets, integrated roster journal or live peer mutation. A decoded request is
 //! UNTRUSTED: authorization and exclusive daemon fencing must precede use.
 //! These types are not capabilities and must never be exposed as an open RPC.
 
@@ -21,6 +21,9 @@ pub mod callback;
 
 #[cfg(unix)]
 pub mod local_auth;
+
+#[cfg(unix)]
+pub mod settlement_ledger;
 
 pub const FRAME_LEN: usize = 129;
 const MAGIC: &[u8; 4] = b"SAPO";

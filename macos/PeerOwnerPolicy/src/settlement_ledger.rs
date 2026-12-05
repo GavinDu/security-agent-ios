@@ -1,0 +1,228 @@
+//! Write-once request-keyed settlement storage for a trusted owner.
+//! A caller MUST supply an independently provisioned, durable private
+//! directory controlled exclusively by the privileged daemon (including
+//! ancestors), hold the real cross-process fence and authenticate the
+//! canonical record before insertion. This is not a listener, an owner
+//! authorization check, or a roster transaction. No deletion or retry API.
+//! A crash can leave a partial file. Its presence permanently blocks fresh
+//! issuance for that request; recovery must investigate it, never repair or
+//! replace it here.
+
+use crate::{nonzero, Id};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+const MAGIC: &[u8; 4] = b"SAS1";
+const HEADER: usize = 4 + 16 + 4;
+pub const MAX_SETTLEMENT_RECORD: usize = 2048;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LedgerError {
+    InvalidDirectory, InvalidRecord, Occupied, Io, ChangedReadback,
+}
+
+/// Does not provision, chmod, follow a final symlink, or delete any entry.
+/// All path-based operations assume trusted immutable ancestors and a
+/// real external exclusive mutation fence. No secret bytes are accepted
+/// by contract; only canonical public settlement record bytes.
+pub struct SettlementLedger {
+    root: PathBuf,
+}
+
+impl SettlementLedger {
+    pub fn open(root: &Path) -> Result<Self, LedgerError> {
+        if !root.is_absolute() { return Err(LedgerError::InvalidDirectory); }
+        let meta = fs::symlink_metadata(root).map_err(|_| LedgerError::InvalidDirectory)?;
+        if !meta.is_dir() || meta.permissions().mode() & 0o7777 != 0o700 {
+            return Err(LedgerError::InvalidDirectory);
+        }
+        // Reject path aliases, including symlink ancestors. The privileged
+        // provisioning owner must also enforce ownership/exclusive access.
+        let canonical = fs::canonicalize(root).map_err(|_| LedgerError::InvalidDirectory)?;
+        if canonical != root { return Err(LedgerError::InvalidDirectory); }
+        Ok(Self { root: canonical })
+    }
+
+    fn path(&self, request: Id) -> Result<PathBuf, LedgerError> {
+        if !nonzero(&request) { return Err(LedgerError::InvalidRecord); }
+        let name: String = request.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(self.root.join(format!("{name}.settled")))
+    }
+
+    fn frame(request: Id, record: &[u8]) -> Result<Vec<u8>, LedgerError> {
+        if !nonzero(&request) || record.is_empty() || record.len() > MAX_SETTLEMENT_RECORD {
+            return Err(LedgerError::InvalidRecord);
+        }
+        let mut frame = Vec::with_capacity(HEADER + record.len());
+        frame.extend_from_slice(MAGIC);
+        frame.extend_from_slice(&request);
+        frame.extend_from_slice(&(record.len() as u32).to_be_bytes());
+        frame.extend_from_slice(record);
+        Ok(frame)
+    }
+
+    fn regular_private(meta: &fs::Metadata) -> bool {
+        meta.is_file() && meta.nlink() == 1 && meta.permissions().mode() & 0o7777 == 0o600
+    }
+
+    /// Read-only observation. Missing is distinct from malformed or
+    /// interrupted content. Neither a read nor a matching byte sequence is
+    /// sufficient authority to emit another settlement.
+    pub fn read(&self, request: Id) -> Result<Option<Vec<u8>>, LedgerError> {
+        let path = self.path(request)?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(value) => value,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(LedgerError::Io),
+        };
+        if !Self::regular_private(&meta) { return Err(LedgerError::InvalidRecord); }
+        // Parent is daemon-controlled and protected by the external fence.
+        let file = File::open(path).map_err(|_| LedgerError::Io)?;
+        let opened = file.metadata().map_err(|_| LedgerError::Io)?;
+        if !Self::regular_private(&opened) || opened.dev() != meta.dev() || opened.ino() != meta.ino() {
+            return Err(LedgerError::InvalidRecord);
+        }
+        let mut bytes = Vec::new();
+        file.take((HEADER + MAX_SETTLEMENT_RECORD + 1) as u64)
+            .read_to_end(&mut bytes).map_err(|_| LedgerError::Io)?;
+        if bytes.len() < HEADER || &bytes[..4] != MAGIC || bytes[4..20] != request {
+            return Err(LedgerError::InvalidRecord);
+        }
+        let length = u32::from_be_bytes(bytes[20..24].try_into().map_err(|_| LedgerError::InvalidRecord)?) as usize;
+        if length == 0 || length > MAX_SETTLEMENT_RECORD || bytes.len() != HEADER + length {
+            return Err(LedgerError::InvalidRecord);
+        }
+        Ok(Some(bytes.split_off(HEADER)))
+    }
+
+    /// Atomic create-new is the replay fence; never truncate or replace.
+    /// File and directory sync plus exact readback precede success. An
+    /// error after creation leaves the occupied entry for recovery, even
+    /// if it is empty or partial. Caller must not reissue on any error.
+    pub fn insert(&self, request: Id, record: &[u8]) -> Result<(), LedgerError> {
+        let path = self.path(request)?;
+        let bytes = Self::frame(request, record)?;
+        let mut file = match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(LedgerError::Occupied),
+            Err(_) => return Err(LedgerError::Io),
+        };
+        let meta = file.metadata().map_err(|_| LedgerError::Io)?;
+        if !Self::regular_private(&meta) { return Err(LedgerError::InvalidRecord); }
+        // Persist directory entry before payload so a crash during the
+        // write is distinguishable from a missing record after startup.
+        let directory = File::open(&self.root).map_err(|_| LedgerError::Io)?;
+        directory.sync_all().map_err(|_| LedgerError::Io)?;
+        file.write_all(&bytes).map_err(|_| LedgerError::Io)?;
+        file.sync_all().map_err(|_| LedgerError::Io)?;
+        directory.sync_all().map_err(|_| LedgerError::Io)?;
+        drop(file);
+        if self.read(request)?.as_deref() != Some(record) { return Err(LedgerError::ChangedReadback); }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt, symlink};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let root = fs::canonicalize(std::env::temp_dir()).unwrap();
+            loop {
+                let name = format!("security-agent-settlement-{}-{}", std::process::id(),
+                    COUNTER.fetch_add(1, Ordering::Relaxed));
+                let path = root.join(name);
+                match fs::DirBuilder::new().mode(0o700).create(&path) {
+                    Ok(()) => return Self(path),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("fixture: {e}"),
+                }
+            }
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    #[test]
+    fn exact_readback_reopen_and_write_once_request_scope() {
+        let f = Fixture::new();
+        let ledger = SettlementLedger::open(&f.0).unwrap();
+        assert_eq!(ledger.read([1; 16]), Ok(None));
+        ledger.insert([1; 16], b"canonical settlement").unwrap();
+        drop(ledger);
+        let ledger = SettlementLedger::open(&f.0).unwrap();
+        assert_eq!(ledger.read([1; 16]), Ok(Some(b"canonical settlement".to_vec())));
+        assert_eq!(ledger.insert([1; 16], b"canonical settlement"), Err(LedgerError::Occupied));
+        assert_eq!(ledger.insert([1; 16], b"different"), Err(LedgerError::Occupied));
+        ledger.insert([2; 16], b"another request").unwrap();
+        assert_eq!(ledger.read([2; 16]), Ok(Some(b"another request".to_vec())));
+    }
+
+    #[test]
+    fn partial_or_malformed_record_is_occupied_not_missing() {
+        let f = Fixture::new();
+        let ledger = SettlementLedger::open(&f.0).unwrap();
+        for mode in 1..=4 {
+            let request = [mode; 16];
+            let path = ledger.path(request).unwrap();
+            let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).unwrap();
+            let mut frame = SettlementLedger::frame(request, b"record").unwrap();
+            match mode {
+                1 => frame.truncate(0),
+                2 => frame.truncate(HEADER + 1),
+                3 => frame[4] ^= 1,
+                _ => frame.push(0),
+            }
+            file.write_all(&frame).unwrap();
+            file.sync_all().unwrap();
+            assert_eq!(ledger.read(request), Err(LedgerError::InvalidRecord));
+            assert_eq!(ledger.insert(request, b"record"), Err(LedgerError::Occupied));
+        }
+    }
+
+    #[test]
+    fn reject_untrusted_paths_and_invalid_bounds() {
+        let f = Fixture::new();
+        let ledger = SettlementLedger::open(&f.0).unwrap();
+        assert_eq!(ledger.insert([0; 16], b"record"), Err(LedgerError::InvalidRecord));
+        assert_eq!(ledger.insert([1; 16], b""), Err(LedgerError::InvalidRecord));
+        assert_eq!(ledger.insert([1; 16], &vec![0; MAX_SETTLEMENT_RECORD + 1]), Err(LedgerError::InvalidRecord));
+        let target = f.0.join("target");
+        fs::write(&target, b"unchanged").unwrap();
+        symlink(&target, ledger.path([1; 16]).unwrap()).unwrap();
+        assert_eq!(ledger.read([1; 16]), Err(LedgerError::InvalidRecord));
+        assert_eq!(ledger.insert([1; 16], b"replace"), Err(LedgerError::Occupied));
+        assert_eq!(fs::read(target).unwrap(), b"unchanged");
+        fs::set_permissions(&f.0, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(SettlementLedger::open(&f.0), Err(LedgerError::InvalidDirectory)));
+    }
+
+    #[test]
+    fn create_new_allows_only_one_winner_for_same_request() {
+        // Storage primitive stress only; production still needs a real
+        // process fence for complete roster/credential transaction custody.
+        let f = Fixture::new();
+        let mut workers = Vec::new();
+        for i in 1..=8u8 {
+            let path = f.0.clone();
+            workers.push(std::thread::spawn(move || {
+                let ledger = SettlementLedger::open(&path).unwrap();
+                (i, ledger.insert([8; 16], &[i]))
+            }));
+        }
+        let results: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        let winners: Vec<_> = results.iter().filter(|(_, result)| result.is_ok()).collect();
+        assert_eq!(winners.len(), 1);
+        assert!(results.iter().all(|(_, r)| matches!(r, Ok(()) | Err(LedgerError::Occupied))));
+        let ledger = SettlementLedger::open(&f.0).unwrap();
+        assert_eq!(ledger.read([8; 16]), Ok(Some(vec![winners[0].0])));
+    }
+}
