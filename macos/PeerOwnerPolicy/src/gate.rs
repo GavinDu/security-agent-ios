@@ -1410,10 +1410,13 @@ mod continuation_tests {
         }));
         assert!(result.is_err());
         assert!(matches!(gate.state, State::Quarantined));
-        client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        let mut bytes = Vec::new();
-        client.read_to_end(&mut bytes).unwrap();
-        assert!(bytes.is_empty());
+        // Darwin may reject SO_RCVTIMEO once the opposite descriptor
+        // is gone. Use bounded nonblocking read instead of setting a
+        // socket timeout after the closure we are trying to verify.
+        client.set_nonblocking(true).unwrap();
+        let mut byte = [0u8; 1];
+        assert_eq!(crate::stream::read_response_before(&mut client, &mut byte,
+            Instant::now() + Duration::from_secs(1)), Ok(0));
     }
 
     #[test]
