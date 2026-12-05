@@ -6,7 +6,7 @@ import NetworkExtension
 /// held. The independently authenticated remote owner is still required.
 final class EnrollmentTerminalCallbackOwner {
     typealias Observation = EnrollmentTerminalObservationPolicy.VerifiedObservation
-    private enum Stage { case idle, waiting, inspecting, done }
+    private enum Stage { case idle, acquiring, waiting, inspecting, done }
     private var stage: Stage = .idle
     private var cancelled = false
     private var session: EnrollmentTerminalReadSession?
@@ -41,7 +41,7 @@ final class EnrollmentTerminalCallbackOwner {
              inspect: @escaping (Observation) throws -> Void, completed: @escaping (Result<Void, Error>) -> Void) {
         guard Thread.isMainThread else { completed(.failure(AgentConfigurationError.preferenceRecoveryRequired)); return }
         guard stage == .idle else { completed(.failure(ProfileSaveSequencer.TransactionError.busy)); return }
-        stage = .waiting
+        stage = .acquiring
         completion = completed
         inspection = inspect
         self.deadline = min(deadline, now().advanced(by: .seconds(30)))
@@ -49,6 +49,7 @@ final class EnrollmentTerminalCallbackOwner {
             try check()
             session = try makeSession()
             try check()
+            stage = .waiting
             guard let limit = self.deadline else { throw AgentConfigurationError.preferenceRecoveryRequired }
             let remaining = now().duration(to: limit).components
             let seconds = max(0, Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18)
@@ -97,14 +98,14 @@ final class EnrollmentTerminalCallbackOwner {
     }
 
     private func check() throws {
-        guard Thread.isMainThread, stage == .waiting || stage == .inspecting else {
+        guard Thread.isMainThread, stage == .acquiring || stage == .waiting || stage == .inspecting else {
             throw AgentConfigurationError.preferenceRecoveryRequired
         }
         guard !cancelled else { throw CancellationError() }
         guard let deadline, now() < deadline else { throw ProfileSaveSequencer.TransactionError.timedOut }
     }
 
-    private func inspectInventory(_ manager: NETunnelProviderManager, inspect: (Observation) throws -> Void) throws {
+    private func inspectInventory(_ manager: NETunnelProviderManager, inspect: @escaping (Observation) throws -> Void) throws {
         guard let session else { throw AgentConfigurationError.preferenceRecoveryRequired }
         try session.inspect({
             try self.check()

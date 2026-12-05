@@ -374,8 +374,8 @@ enum SharedKeychain {
     /// acquire the session before requesting a fresh OS inventory.
     static func recoverEnrollmentTerminalObservation(expected: MacEnrollmentAddressReceipt.Expected,
         generation: UUID, baselineDigest: String, dispatchID: UUID, commitID: UUID,
-        verifyOwner: @escaping () throws -> Void, readNative: () throws -> NativePreferenceCommitSnapshot?,
-        inspect: (EnrollmentTerminalObservationPolicy.VerifiedObservation) throws -> Void = { _ in }) throws {
+        verifyOwner: @escaping () throws -> Void, readNative: @escaping () throws -> NativePreferenceCommitSnapshot?,
+        inspect: @escaping (EnrollmentTerminalObservationPolicy.VerifiedObservation) throws -> Void = { _ in }) throws {
         let session = try makeEnrollmentTerminalReadSession(expected: expected, generation: generation,
             baselineDigest: baselineDigest, dispatchID: dispatchID, commitID: commitID, verifyOwner: verifyOwner)
         try session.inspect(readNative, inspect)

@@ -109,4 +109,24 @@ final class EnrollmentTerminalCallbackOwnerTests: XCTestCase {
             wait(for: [done], timeout: 3)
         }
     }
+
+    func testCancellationDuringAcquisitionReleasesBeforeCompletion() {
+        var io = NativeVPNOperations()
+        weak var witness: LeaseWitness?
+        let done = expectation(description: "cancelled during acquisition")
+        io.loadAll = { _ in XCTFail("cancelled acquisition must not load") }
+        let owner = EnrollmentTerminalCallbackOwner(io: io)
+        owner.run(deadline: ContinuousClock().now.advanced(by: .seconds(5)), makeSession: {
+            let lease = LeaseWitness(); witness = lease
+            owner.cancel()
+            return .init(inspect: { _, _ in withExtendedLifetime(lease) {}; XCTFail("cancelled") })
+        }, inspect: { _ in XCTFail("cancelled") }, completed: { result in
+            if case .failure(let error) = result { XCTAssertTrue(error is CancellationError) }
+            else { XCTFail("cancelled") }
+            XCTAssertNil(witness)
+            done.fulfill()
+        })
+        wait(for: [done], timeout: 3)
+    }
+
 }
