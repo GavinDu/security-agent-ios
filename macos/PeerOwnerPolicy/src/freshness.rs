@@ -52,6 +52,32 @@ impl FreshnessRequest {
     pub fn nonce(&self) -> [u8; 32] { self.nonce }
 }
 
+/// Distinct duplex enrollment continuation request. Its frame cannot be
+/// admitted through the one-shot SAPF freshness or SAPO mutation decoder.
+/// A successful decode is not authentication or permission to retain a lease.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ContinuationRequest(FreshnessRequest);
+
+impl ContinuationRequest {
+    pub fn decode(frame: &[u8]) -> Result<Self, Error> {
+        if frame.len() != FRESHNESS_FRAME_LEN || &frame[..4] != b"SAPC" {
+            return Err(Error::InvalidFrame);
+        }
+        let mut original = [0u8; FRESHNESS_FRAME_LEN];
+        original.copy_from_slice(frame);
+        original[..4].copy_from_slice(b"SAPF");
+        FreshnessRequest::decode(&original).map(Self)
+    }
+
+    pub fn canonical_frame(&self) -> [u8; FRESHNESS_FRAME_LEN] {
+        let mut bytes = self.0.canonical_frame();
+        bytes[..4].copy_from_slice(b"SAPC");
+        bytes
+    }
+
+    pub fn freshness(&self) -> &FreshnessRequest { &self.0 }
+}
+
 #[cfg(test)]
 pub(crate) fn frame() -> [u8; FRESHNESS_FRAME_LEN] {
     let mut bytes = [0; FRESHNESS_FRAME_LEN];
@@ -93,6 +119,22 @@ mod tests {
         invalid[5] = 2;
         invalid[128] = 2;
         assert!(FreshnessRequest::decode(&invalid).is_err());
+    }
+
+    #[test]
+    fn continuation_is_distinct_and_exact() {
+        let mut bytes = frame();
+        assert!(ContinuationRequest::decode(&bytes).is_err());
+        bytes[..4].copy_from_slice(b"SAPC");
+        let request = ContinuationRequest::decode(&bytes).unwrap();
+        assert_eq!(request.canonical_frame(), bytes);
+        assert!(FreshnessRequest::decode(&bytes).is_err());
+        assert!(UntrustedRequest::decode(&bytes[..FRAME_LEN]).is_err());
+        for n in 0..FRESHNESS_FRAME_LEN {
+            assert!(ContinuationRequest::decode(&bytes[..n]).is_err());
+        }
+        bytes[FRAME_LEN..].fill(0);
+        assert!(ContinuationRequest::decode(&bytes).is_err());
     }
 
     #[test]

@@ -229,6 +229,50 @@ pub enum FreshnessServiceResult {
     ReplyFailed(FreshnessReplyError),
 }
 
+/// Trusted adapter contract for a bounded duplex transaction. The grant
+/// must cryptographically bind request, independently minted unpredictable
+/// lease ID, initial signer and roster, and authorized lifetime. Terminal
+/// verification must authenticate the remote client and bind its exact
+/// terminal observation to the issued grant (not just an echoed lease ID).
+/// This crate does not implement the cryptography or actual process fence.
+#[cfg(unix)]
+pub trait ContinuationBackend {
+    fn observe(&mut self, request: &crate::freshness::ContinuationRequest, expires: std::time::Instant)
+        -> Result<FreshnessObservation, FreshnessBackendFailure>;
+    fn issue_grant(&mut self, request: &crate::freshness::ContinuationRequest, lease_id: Id,
+        initial: &FreshnessObservation, expires: std::time::Instant)
+        -> Result<Vec<u8>, FreshnessBackendFailure>;
+    fn verify_terminal(&mut self, request: &crate::freshness::ContinuationRequest, lease_id: Id,
+        initial: &FreshnessObservation, grant: &[u8], acknowledgment: &[u8], expires: std::time::Instant)
+        -> Result<(), FreshnessBackendFailure>;
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContinuationResult {
+    VerifiedTerminal,
+    Refused(GateError),
+    Quarantined,
+}
+
+/// On any uncertain exit after acquiring the gate, close the owned
+/// connection and quarantine, including panic during a backend callback.
+#[cfg(unix)]
+struct ContinuationCustody<'a> {
+    gate: &'a mut OwnerGate,
+    stream: Option<std::os::unix::net::UnixStream>,
+    lease: FreshnessLease,
+    settled: bool,
+}
+
+#[cfg(unix)]
+impl Drop for ContinuationCustody<'_> {
+    fn drop(&mut self) {
+        drop(self.stream.take());
+        if !self.settled { self.gate.state = State::Quarantined; }
+    }
+}
+
 struct FreshnessActive {
     lease: FreshnessLease,
     evidence: FreshnessReadback,
@@ -376,6 +420,71 @@ impl OwnerGate {
             Err(FreshnessReplyError::Gate(GateError::Expired)) => FreshnessServiceResult::Contained,
             Err(error) => FreshnessServiceResult::ReplyFailed(error),
         }
+    }
+
+    /// Separate duplex service. No SAPF response or detached lease can
+    /// enter this path. The exclusive gate borrow and original connection
+    /// survive grant delivery, terminal verification and final observation.
+    /// Caller holds the actual cross-process fence throughout. EOF alone
+    /// is not an authenticated success response to the client.
+    #[cfg(unix)]
+    pub fn serve_continuation(&mut self, authorized: crate::local_auth::AuthorizedContinuation,
+        backend: &mut impl ContinuationBackend) -> ContinuationResult
+    {
+        match self.state {
+            State::Idle => {},
+            State::Quarantined => return ContinuationResult::Refused(GateError::Quarantined),
+            _ => return ContinuationResult::Refused(GateError::Busy),
+        }
+        let Some((request, lease_id, stream, expires)) = authorized.into_parts() else {
+            return ContinuationResult::Refused(GateError::Expired);
+        };
+        if !nonzero(&lease_id) || request.freshness().original().generation() != self.generation {
+            return ContinuationResult::Refused(GateError::InvalidPlan);
+        }
+        // Initial external observation may fail or unwind. Preserve a
+        // conservative gate until exact acquisition is possible.
+        self.state = State::Quarantined;
+        let initial = match backend.observe(&request, expires) {
+            Ok(value) if nonzero(&value.signing_public_key) => value,
+            _ => return ContinuationResult::Quarantined,
+        };
+        self.state = State::Idle;
+        let lease = match self.acquire_freshness_inner(*request.freshness(), initial.readback.clone(), expires) {
+            Ok(value) => value,
+            Err(_) => { self.state = State::Quarantined; return ContinuationResult::Quarantined; }
+        };
+        let mut custody = ContinuationCustody { gate: self, stream: Some(stream), lease, settled: false };
+        let live = || std::time::Instant::now() < expires;
+        if !live() { return ContinuationResult::Quarantined; }
+        let grant = match backend.issue_grant(&request, lease_id, &initial, expires) {
+            Ok(value) if !value.is_empty() && value.len() <= crate::stream::MAX_FRESHNESS_RESPONSE => value,
+            _ => return ContinuationResult::Quarantined,
+        };
+        if !live() || backend.observe(&request, expires).ok().as_ref() != Some(&initial) || !live() {
+            return ContinuationResult::Quarantined;
+        }
+        let Some(stream) = custody.stream.as_mut() else { return ContinuationResult::Quarantined; };
+        if crate::stream::write_continuation_grant(stream, &grant, expires).is_err() {
+            return ContinuationResult::Quarantined;
+        }
+        let ack = match crate::stream::read_continuation_ack(stream, expires) {
+            Ok(value) => value,
+            Err(_) => return ContinuationResult::Quarantined,
+        };
+        if !live() || backend.verify_terminal(&request, lease_id, &initial, &grant, &ack, expires).is_err()
+            || !live() || backend.observe(&request, expires).ok().as_ref() != Some(&initial) || !live()
+        {
+            return ContinuationResult::Quarantined;
+        }
+        // No further client operation may use this connection or lease.
+        // Close first; only exact terminal verification permits release.
+        drop(custody.stream.take());
+        if custody.gate.finish_freshness(custody.lease, initial.readback).is_err() {
+            return ContinuationResult::Quarantined;
+        }
+        custody.settled = true;
+        ContinuationResult::VerifiedTerminal
     }
 
     fn acquire_freshness_inner(&mut self, request: crate::freshness::FreshnessRequest,
@@ -1141,4 +1250,122 @@ mod freshness_tests {
         }
     }
 
+}
+
+#[cfg(all(test, unix))]
+mod continuation_tests {
+    use super::*;
+    use crate::{freshness, Peer};
+    use std::io::{Read, Write};
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    struct Backend {
+        initial: FreshnessObservation,
+        observations: usize,
+        terminal_calls: usize,
+        drift: bool,
+        reject: bool,
+    }
+
+    impl ContinuationBackend for Backend {
+        fn observe(&mut self, _: &freshness::ContinuationRequest, _: Instant)
+            -> Result<FreshnessObservation, FreshnessBackendFailure>
+        {
+            self.observations += 1;
+            let mut current = self.initial.clone();
+            if self.drift && self.observations == 3 { current.signing_public_key = [99; 32]; }
+            Ok(current)
+        }
+        fn issue_grant(&mut self, request: &freshness::ContinuationRequest, lease: Id,
+            _: &FreshnessObservation, _: Instant) -> Result<Vec<u8>, FreshnessBackendFailure>
+        {
+            assert_eq!(request.freshness().nonce(), [5; 32]);
+            assert_eq!(lease, [11; 16]);
+            Ok(b"fixture grant".to_vec())
+        }
+        fn verify_terminal(&mut self, _: &freshness::ContinuationRequest, lease: Id,
+            _: &FreshnessObservation, grant: &[u8], ack: &[u8], _: Instant)
+            -> Result<(), FreshnessBackendFailure>
+        {
+            self.terminal_calls += 1;
+            assert_eq!(lease, [11; 16]);
+            assert_eq!(grant, b"fixture grant");
+            // Fixture only: real backend must verify cryptographic proof.
+            if self.reject || ack != b"fixture terminal" { Err(FreshnessBackendFailure) }
+            else { Ok(()) }
+        }
+    }
+
+    fn fixture() -> (freshness::ContinuationRequest, Backend) {
+        let mut frame = freshness::frame();
+        frame[..4].copy_from_slice(b"SAPC");
+        let request = freshness::ContinuationRequest::decode(&frame).unwrap();
+        let prior = PublicRoster::new([42; 32], [2; 16], [3; 16], 7,
+            vec![Peer::new([8; 32], 2).unwrap()]).unwrap();
+        let current = PublicRoster::new([42; 32], [2; 16], [3; 16], 8,
+            vec![Peer::new([8; 32], 2).unwrap(), Peer::new([9; 32], 3).unwrap()]).unwrap();
+        (request, Backend { initial: FreshnessObservation { readback: FreshnessReadback {
+            prior, current, request_id: [1; 16], transaction: [4; 16], slot: 3, pending: false
+        }, signing_public_key: [7; 32] }, observations: 0, terminal_calls: 0, drift: false, reject: false })
+    }
+
+    #[test]
+    fn same_connection_terminal_verification_or_quarantine() {
+        for mode in 0..5 {
+            let (request, mut backend) = fixture();
+            backend.drift = mode == 2;
+            backend.reject = mode == 1;
+            let (server, mut client) = UnixStream::pair().unwrap();
+            let expiry = Instant::now() + Duration::from_secs(3);
+            let authorized = crate::local_auth::AuthorizedContinuation::fixture(request, [11; 16], server, expiry);
+            let thread = std::thread::spawn(move || {
+                client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut prefix = [0u8; 8];
+                client.read_exact(&mut prefix).unwrap();
+                assert_eq!(&prefix[..4], b"SACG");
+                let mut bytes = vec![0; u32::from_be_bytes(prefix[4..].try_into().unwrap()) as usize];
+                client.read_exact(&mut bytes).unwrap();
+                assert_eq!(bytes, b"fixture grant");
+                if mode == 3 { return; } // disconnect without terminal frame
+                let ack = b"fixture terminal";
+                client.write_all(b"SACA").unwrap();
+                client.write_all(&(ack.len() as u32).to_be_bytes()).unwrap();
+                client.write_all(ack).unwrap();
+                if mode == 4 { client.write_all(b"x").unwrap(); }
+                client.shutdown(Shutdown::Write).unwrap();
+                let mut tail = Vec::new();
+                client.read_to_end(&mut tail).unwrap();
+                assert!(tail.is_empty());
+            });
+            let mut gate = OwnerGate::new([2; 16]).unwrap();
+            let result = gate.serve_continuation(authorized, &mut backend);
+            thread.join().unwrap();
+            if mode == 0 {
+                assert_eq!(result, ContinuationResult::VerifiedTerminal);
+                assert!(matches!(gate.state, State::Idle));
+                assert_eq!(backend.observations, 3);
+                assert_eq!(backend.terminal_calls, 1);
+            } else {
+                assert_eq!(result, ContinuationResult::Quarantined);
+                assert!(matches!(gate.state, State::Quarantined));
+                assert!(matches!(gate.acquire_freshness_inner(*request.freshness(),
+                    backend.initial.readback.clone(), Instant::now() + Duration::from_secs(1)),
+                    Err(GateError::Quarantined)));
+                if mode >= 3 { assert_eq!(backend.terminal_calls, 0); }
+            }
+        }
+    }
+
+    #[test]
+    fn expired_approval_refused_before_observation() {
+        let (request, mut backend) = fixture();
+        let (server, _client) = UnixStream::pair().unwrap();
+        let auth = crate::local_auth::AuthorizedContinuation::fixture(request, [11; 16], server, Instant::now());
+        let mut gate = OwnerGate::new([2; 16]).unwrap();
+        assert_eq!(gate.serve_continuation(auth, &mut backend), ContinuationResult::Refused(GateError::Expired));
+        assert_eq!(backend.observations, 0);
+        assert!(matches!(gate.state, State::Idle));
+    }
 }
