@@ -1503,8 +1503,8 @@ mod continuation_tests {
                 client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                 let mut grant = [0u8; 21];
                 client.read_exact(&mut grant).unwrap();
-                assert_eq!(&grant[..8], b"SACG\\x00\\x00\\x00\\x0d");
-                client.write_all(b"SACA\\x00\\x00\\x00\\x10fixture terminal").unwrap();
+                assert_eq!(&grant[..8], b"SACG\x00\x00\x00\x0d");
+                client.write_all(b"SACA\x00\x00\x00\x10fixture terminal").unwrap();
                 client.shutdown(Shutdown::Write).unwrap();
                 let mut tail = Vec::new();
                 client.read_to_end(&mut tail).unwrap();
