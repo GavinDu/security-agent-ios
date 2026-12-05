@@ -197,4 +197,67 @@ final class EnrollmentBoundedConnectionTests: XCTestCase {
         } catch EnrollmentBoundedConnection.Failure.wrongPhase {}
     }
 
+
+    func testSettlementRequiresExactFrameAndEOFOnOriginalStream() async throws {
+        for coalesced in [false, true] {
+            var chunks: [EnrollmentBoundedConnection.Chunk] = [
+                .init(data: Data("SACG".utf8) + Data([0, 0, 0, 1]), eof: false),
+                .init(data: Data([1]), eof: false),
+                .init(data: Data("SA".utf8), eof: false),
+                .init(data: Data("CS".utf8) + Data([0, 0, 0, 3]), eof: false),
+                .init(data: Data([4]), eof: false),
+                .init(data: Data([5, 6]), eof: coalesced)
+            ]
+            if !coalesced { chunks.append(.init(data: nil, eof: true)) }
+            let script = ReadScript(chunks)
+            let closed = expectation(description: "close settlement once")
+            closed.assertForOverFulfill = true
+            let connection = EnrollmentBoundedConnection(send: { _, done in done(.success(())) },
+                read: { maximum, done in done(.success(script.next(maximum))) },
+                close: { closed.fulfill() }, finalSend: { bytes, done in
+                    XCTAssertEqual(bytes, Data("SACA".utf8) + Data([0, 0, 0, 2, 2, 3]))
+                    done(.success(()))
+                    done(.failure(CancellationError()))
+                })
+            let end = deadline()
+            _ = try await connection.receiveContinuationGrant(continuationRequest(), deadline: end)
+            let result = try await connection.receiveContinuationSettlement(Data([2, 3]), deadline: end)
+            XCTAssertEqual(result, Data([4, 5, 6]))
+            await fulfillment(of: [closed], timeout: 2)
+            do {
+                _ = try await connection.receiveContinuationSettlement(Data([2, 3]), deadline: end)
+                XCTFail("replayed settlement")
+            } catch EnrollmentBoundedConnection.Failure.wrongPhase {}
+        }
+    }
+
+    func testSettlementRejectsEOFOnlyTruncationWrongMagicAndTrailingData() async throws {
+        typealias Chunk = EnrollmentBoundedConnection.Chunk
+        let invalid: [[Chunk]] = [
+            [.init(data: nil, eof: true)],
+            [.init(data: Data("SACG".utf8) + Data([0, 0, 0, 1]), eof: false)],
+            [.init(data: Data("SACS".utf8) + Data([0, 0, 0, 0]), eof: false)],
+            [.init(data: Data("SACS".utf8) + Data([0, 0, 32, 1]), eof: false)],
+            [.init(data: Data("SACS".utf8) + Data([0, 0, 0, 2]), eof: false),
+             .init(data: Data([4]), eof: true)],
+            [.init(data: Data("SACS".utf8) + Data([0, 0, 0, 1]), eof: false),
+             .init(data: Data([4]), eof: false), .init(data: Data([9]), eof: true)]
+        ]
+        for tail in invalid {
+            let script = ReadScript([.init(data: Data("SACG".utf8) + Data([0, 0, 0, 1]), eof: false),
+                .init(data: Data([1]), eof: false)] + tail)
+            let closed = expectation(description: "bad settlement closed")
+            let connection = EnrollmentBoundedConnection(send: { _, done in done(.success(())) },
+                read: { maximum, done in done(.success(script.next(maximum))) },
+                close: { closed.fulfill() }, finalSend: { _, done in done(.success(())) })
+            let end = deadline()
+            _ = try await connection.receiveContinuationGrant(continuationRequest(), deadline: end)
+            do {
+                _ = try await connection.receiveContinuationSettlement(Data([2]), deadline: end)
+                XCTFail("accepted invalid settlement")
+            } catch {}
+            await fulfillment(of: [closed], timeout: 2)
+        }
+    }
+
 }

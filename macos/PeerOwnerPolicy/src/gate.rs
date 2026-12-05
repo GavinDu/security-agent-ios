@@ -245,12 +245,22 @@ pub trait ContinuationBackend {
     fn verify_terminal(&mut self, request: &crate::freshness::ContinuationRequest, lease_id: Id,
         initial: &FreshnessObservation, grant: &[u8], acknowledgment: &[u8], expires: std::time::Instant)
         -> Result<(), FreshnessBackendFailure>;
+
+    /// Settlement-capable path only. Backend MUST atomically persist and
+    /// reread the authenticated exact record before signing; it must not
+    /// reissue on an existing or uncertain insert. Default refuses, never
+    /// silently falls back to EOF-only completion.
+    fn settle_terminal(&mut self, _request: &crate::freshness::ContinuationRequest, _lease_id: Id,
+        _initial: &FreshnessObservation, _grant: &[u8], _acknowledgment: &[u8], _expires: std::time::Instant)
+        -> Result<Vec<u8>, FreshnessBackendFailure>
+    { Err(FreshnessBackendFailure) }
 }
 
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContinuationResult {
     VerifiedTerminal,
+    DeliveredSettlement,
     Refused(GateError),
     Quarantined,
 }
@@ -431,6 +441,22 @@ impl OwnerGate {
     pub fn serve_continuation(&mut self, authorized: crate::local_auth::AuthorizedContinuation,
         backend: &mut impl ContinuationBackend) -> ContinuationResult
     {
+        self.serve_continuation_inner(authorized, backend, false)
+    }
+
+    /// Explicit settlement-required policy, selected by trusted owner
+    /// before serving the stream; no network-controlled downgrade.
+    #[cfg(unix)]
+    pub fn serve_settled_continuation(&mut self, authorized: crate::local_auth::AuthorizedContinuation,
+        backend: &mut impl ContinuationBackend) -> ContinuationResult
+    {
+        self.serve_continuation_inner(authorized, backend, true)
+    }
+
+    #[cfg(unix)]
+    fn serve_continuation_inner(&mut self, authorized: crate::local_auth::AuthorizedContinuation,
+        backend: &mut impl ContinuationBackend, require_settlement: bool) -> ContinuationResult
+    {
         match self.state {
             State::Idle => {},
             State::Quarantined => return ContinuationResult::Refused(GateError::Quarantined),
@@ -472,19 +498,36 @@ impl OwnerGate {
             Ok(value) => value,
             Err(_) => return ContinuationResult::Quarantined,
         };
-        if !live() || backend.verify_terminal(&request, lease_id, &initial, &grant, &ack, expires).is_err()
+        if !live() { return ContinuationResult::Quarantined; }
+        if require_settlement {
+            // The settlement callback performs terminal verification itself,
+            // exactly once, then durable insert/readback and signing.
+            let receipt = match backend.settle_terminal(&request, lease_id, &initial, &grant, &ack, expires) {
+                Ok(bytes) if !bytes.is_empty() && bytes.len() <= crate::stream::MAX_FRESHNESS_RESPONSE => bytes,
+                _ => return ContinuationResult::Quarantined,
+            };
+            if !live() || backend.observe(&request, expires).ok().as_ref() != Some(&initial) || !live() {
+                return ContinuationResult::Quarantined;
+            }
+            if crate::stream::write_continuation_settlement(stream, &receipt, expires).is_err()
+                || !live() || backend.observe(&request, expires).ok().as_ref() != Some(&initial) || !live()
+            {
+                return ContinuationResult::Quarantined;
+            }
+        } else if backend.verify_terminal(&request, lease_id, &initial, &grant, &ack, expires).is_err()
             || !live() || backend.observe(&request, expires).ok().as_ref() != Some(&initial) || !live()
         {
             return ContinuationResult::Quarantined;
         }
         // No further client operation may use this connection or lease.
-        // Close first; only exact terminal verification permits release.
+        // Close first; no release on an uncertain write or observation.
         drop(custody.stream.take());
         if custody.gate.finish_freshness(custody.lease, initial.readback).is_err() {
             return ContinuationResult::Quarantined;
         }
         custody.settled = true;
-        ContinuationResult::VerifiedTerminal
+        if require_settlement { ContinuationResult::DeliveredSettlement }
+        else { ContinuationResult::VerifiedTerminal }
     }
 
     fn acquire_freshness_inner(&mut self, request: crate::freshness::FreshnessRequest,
@@ -1267,6 +1310,8 @@ mod continuation_tests {
         terminal_calls: usize,
         drift: bool,
         reject: bool,
+        settlement_calls: usize,
+        settlement: Option<Vec<u8>>,
     }
 
     impl ContinuationBackend for Backend {
@@ -1296,6 +1341,14 @@ mod continuation_tests {
             if self.reject || ack != b"fixture terminal" { Err(FreshnessBackendFailure) }
             else { Ok(()) }
         }
+        fn settle_terminal(&mut self, request: &freshness::ContinuationRequest, lease: Id,
+            initial: &FreshnessObservation, grant: &[u8], ack: &[u8], expires: Instant)
+            -> Result<Vec<u8>, FreshnessBackendFailure>
+        {
+            self.settlement_calls += 1;
+            self.verify_terminal(request, lease, initial, grant, ack, expires)?;
+            self.settlement.clone().ok_or(FreshnessBackendFailure)
+        }
     }
 
     fn fixture() -> (freshness::ContinuationRequest, Backend) {
@@ -1308,7 +1361,8 @@ mod continuation_tests {
             vec![Peer::new([8; 32], 2).unwrap(), Peer::new([9; 32], 3).unwrap()]).unwrap();
         (request, Backend { initial: FreshnessObservation { readback: FreshnessReadback {
             prior, current, request_id: [1; 16], transaction: [4; 16], slot: 3, pending: false
-        }, signing_public_key: [7; 32] }, observations: 0, terminal_calls: 0, drift: false, reject: false })
+        }, signing_public_key: [7; 32] }, observations: 0, terminal_calls: 0, drift: false, reject: false,
+            settlement_calls: 0, settlement: None })
     }
 
     #[test]
@@ -1429,4 +1483,51 @@ mod continuation_tests {
         assert_eq!(backend.observations, 0);
         assert!(matches!(gate.state, State::Idle));
     }
+
+    #[test]
+    fn settlement_required_delivers_only_bounded_receipt_after_terminal_verification() {
+        for mode in 0..6 {
+            let (request, mut backend) = fixture();
+            backend.settlement = match mode {
+                1 => None,
+                2 => Some(vec![]),
+                3 => Some(vec![0; crate::stream::MAX_FRESHNESS_RESPONSE + 1]),
+                _ => Some(b"fixture signed settlement".to_vec()),
+            };
+            backend.reject = mode == 4;
+            backend.drift = mode == 5;
+            let (server, mut client) = UnixStream::pair().unwrap();
+            let authorized = crate::local_auth::AuthorizedContinuation::fixture(request, [11; 16], server,
+                Instant::now() + Duration::from_secs(3));
+            let worker = std::thread::spawn(move || {
+                client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut grant = [0u8; 21];
+                client.read_exact(&mut grant).unwrap();
+                assert_eq!(&grant[..8], b"SACG\\x00\\x00\\x00\\x0d");
+                client.write_all(b"SACA\\x00\\x00\\x00\\x10fixture terminal").unwrap();
+                client.shutdown(Shutdown::Write).unwrap();
+                let mut tail = Vec::new();
+                client.read_to_end(&mut tail).unwrap();
+                tail
+            });
+            let mut gate = OwnerGate::new([2; 16]).unwrap();
+            let result = gate.serve_settled_continuation(authorized, &mut backend);
+            let tail = worker.join().unwrap();
+            assert_eq!(backend.settlement_calls, 1);
+            assert_eq!(backend.terminal_calls, 1);
+            if mode == 0 {
+                assert_eq!(result, ContinuationResult::DeliveredSettlement);
+                assert_eq!(&tail[..4], b"SACS");
+                assert_eq!(&tail[4..8], &(25u32.to_be_bytes()));
+                assert_eq!(&tail[8..], b"fixture signed settlement");
+                assert!(matches!(gate.state, State::Idle));
+                assert_eq!(backend.observations, 4);
+            } else {
+                assert_eq!(result, ContinuationResult::Quarantined);
+                assert!(tail.is_empty());
+                assert!(matches!(gate.state, State::Quarantined));
+            }
+        }
+    }
+
 }
