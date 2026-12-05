@@ -389,4 +389,98 @@ final class EnrollmentContinuationGrantTests: XCTestCase {
         }
     }
 
+
+    func testSignedSettlementBindsExactTerminalAndDurableRequestRecord() async throws {
+        let signer = Curve25519.Signing.PrivateKey(), exporter = SymmetricKey(size: .bits256)
+        let pin = signer.publicKey.rawRepresentation, observation = commitment()
+        let session = try Policy.ClientSession(expected: expected(), generation: UUID(),
+            independentlyPinnedSigner: pin, authenticatedExporter: exporter)
+        let context = await session.context
+        let bytes = try wire(context, signer: signer, exporter: exporter)
+        let grant = try await session.verify(bytes, readPersistedPin: { pin })
+        let ack = try await session.terminalAcknowledgment(expected: observation,
+            readCommitment: { observation }, readPersistedPin: { pin }, verifyOwner: {})
+        let verifier = try Policy.TerminalVerifier(context: context, exactIssuedGrant: bytes,
+            expectedLease: grant.leaseID, expectedChallenge: grant.serverChallenge,
+            authenticatedExporter: exporter, ownerDeadline: grant.deadline)
+        var records: [UUID: Data] = [:], inserts = 0
+        let settlement = try await verifier.verifyAndSettle(ack, expected: observation,
+            readExpectedCommitment: { observation }, signingKey: signer, readPersistedSigner: { pin },
+            verifyOwner: {}, readRecord: { records[$0] }, insertIfAbsent: { id, record in
+                XCTAssertEqual(id, context.expected.requestID)
+                XCTAssertNil(records[id])
+                records[id] = record; inserts += 1; return .inserted
+            })
+        let verified = try Policy.verifySettlement(settlement, grant: grant, exactAcknowledgment: ack,
+            expected: observation, readPersistedPin: { pin }, verifyOwner: {})
+        XCTAssertEqual(verified.requestID, context.expected.requestID)
+        XCTAssertEqual(verified.leaseID, grant.leaseID)
+        XCTAssertEqual(verified.recordDigest, Data(SHA256.hash(data: try XCTUnwrap(records[verified.requestID]))))
+        XCTAssertEqual(inserts, 1)
+        XCTAssertThrowsError(try Policy.verifySettlement(settlement + Data([0]), grant: grant,
+            exactAcknowledgment: ack, expected: observation, readPersistedPin: { pin }, verifyOwner: {}))
+        XCTAssertThrowsError(try Policy.verifySettlement(settlement, grant: grant,
+            exactAcknowledgment: ack + Data([0]), expected: observation, readPersistedPin: { pin }, verifyOwner: {}))
+        XCTAssertThrowsError(try Policy.verifySettlement(settlement, grant: grant,
+            exactAcknowledgment: ack, expected: commitment(), readPersistedPin: { pin }, verifyOwner: {}))
+        XCTAssertThrowsError(try Policy.verifySettlement(settlement, grant: grant,
+            exactAcknowledgment: ack, expected: observation, readPersistedPin: { Data(repeating: 1, count: 32) }, verifyOwner: {}))
+        // Reconstructing an actor cannot replay a durably recorded request.
+        let restarted = try Policy.TerminalVerifier(context: context, exactIssuedGrant: bytes,
+            expectedLease: grant.leaseID, expectedChallenge: grant.serverChallenge,
+            authenticatedExporter: exporter, ownerDeadline: grant.deadline)
+        do {
+            _ = try await restarted.verifyAndSettle(ack, expected: observation,
+                readExpectedCommitment: { observation }, signingKey: signer, readPersistedSigner: { pin },
+                verifyOwner: {}, readRecord: { records[$0] }, insertIfAbsent: { _, _ in
+                    XCTFail("replayed durable insertion"); return .alreadyExists
+                })
+            XCTFail("reissued settlement")
+        } catch { XCTAssertEqual(error as? Policy.Failure, .alreadySettled) }
+        XCTAssertEqual(inserts, 1)
+    }
+
+    func testSettlementFailsClosedOnInterruptedInsertDriftAndSignerChange() async throws {
+        let signer = Curve25519.Signing.PrivateKey(), exporter = SymmetricKey(size: .bits256)
+        let pin = signer.publicKey.rawRepresentation, observation = commitment()
+        enum Interrupted: Error { case write }
+        for mode in 0..<4 {
+            let session = try Policy.ClientSession(expected: expected(), generation: UUID(),
+                independentlyPinnedSigner: pin, authenticatedExporter: exporter)
+            let context = await session.context
+            let bytes = try wire(context, signer: signer, exporter: exporter)
+            let grant = try await session.verify(bytes, readPersistedPin: { pin })
+            let ack = try await session.terminalAcknowledgment(expected: observation,
+                readCommitment: { observation }, readPersistedPin: { pin }, verifyOwner: {})
+            let verifier = try Policy.TerminalVerifier(context: context, exactIssuedGrant: bytes,
+                expectedLease: grant.leaseID, expectedChallenge: grant.serverChallenge,
+                authenticatedExporter: exporter, ownerDeadline: grant.deadline)
+            var record: Data?, writes = 0
+            do {
+                _ = try await verifier.verifyAndSettle(ack, expected: observation,
+                    readExpectedCommitment: { observation }, signingKey: signer, readPersistedSigner: {
+                        mode == 3 ? Data(repeating: 1, count: 32) : pin
+                    }, verifyOwner: {}, readRecord: { _ in record }, insertIfAbsent: { _, bytes in
+                        writes += 1
+                        record = mode == 1 ? Data([0]) : bytes
+                        if mode == 0 { throw Interrupted.write }
+                        return mode == 2 ? .alreadyExists : .inserted
+                    })
+                XCTFail("settled uncertain/changed insertion")
+            } catch {
+                if mode == 0 { XCTAssertTrue(error is Interrupted) }
+                else { XCTAssertEqual(error as? Policy.Failure, mode == 1 ? .changedSettlement : mode == 2 ? .alreadySettled : .pinChanged) }
+            }
+            XCTAssertEqual(writes, mode == 3 ? 0 : 1)
+            do {
+                _ = try await verifier.verifyAndSettle(ack, expected: observation,
+                    readExpectedCommitment: { observation }, signingKey: signer, readPersistedSigner: { pin },
+                    verifyOwner: {}, readRecord: { _ in record }, insertIfAbsent: { _, _ in
+                        XCTFail("spent verifier retried"); return .alreadyExists
+                    })
+                XCTFail("spent verifier reused")
+            } catch { XCTAssertEqual(error as? Policy.Failure, .spent) }
+        }
+    }
+
 }
