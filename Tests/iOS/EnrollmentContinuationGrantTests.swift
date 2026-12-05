@@ -96,4 +96,171 @@ final class EnrollmentContinuationGrantTests: XCTestCase {
         do { _ = try await session.verify(bytes, readPersistedPin: { pin }); XCTFail("late grant") }
         catch { XCTAssertEqual(error as? Policy.Failure, .expired) }
     }
+
+    private func commitment() -> Policy.TerminalCommitment {
+        .init(dispatchID: UUID(), commitID: UUID(),
+            observationDigest: Data(SHA256.hash(data: Data("exact terminal observation".utf8))))
+    }
+
+    func testTerminalProofBindsExactGrantAndIndependentCommitment() async throws {
+        let signer = Curve25519.Signing.PrivateKey(), exporter = SymmetricKey(size: .bits256)
+        let pin = signer.publicKey.rawRepresentation, lease = UUID(), e = expected()
+        let session = try Policy.ClientSession(expected: e, generation: UUID(),
+            independentlyPinnedSigner: pin, authenticatedExporter: exporter)
+        let context = await session.context
+        let bytes = try wire(context, signer: signer, exporter: exporter, lease: lease)
+        let grant = try await session.verify(bytes, readPersistedPin: { pin })
+        let observation = commitment()
+        let verifier = try Policy.TerminalVerifier(context: context, exactIssuedGrant: bytes,
+            expectedLease: lease, expectedChallenge: grant.serverChallenge,
+            authenticatedExporter: exporter, ownerDeadline: grant.deadline)
+        let ack = try await session.terminalAcknowledgment(expected: observation,
+            readCommitment: { observation }, readPersistedPin: { pin }, verifyOwner: {})
+        try await verifier.verify(ack, expected: observation,
+            readExpectedCommitment: { observation }, verifyOwner: {})
+        do {
+            _ = try await session.terminalAcknowledgment(expected: observation,
+                readCommitment: { observation }, readPersistedPin: { pin }, verifyOwner: {})
+            XCTFail("terminal proof replayed by client")
+        } catch { XCTAssertEqual(error as? Policy.Failure, .spent) }
+        do {
+            try await verifier.verify(ack, expected: observation,
+                readExpectedCommitment: { observation }, verifyOwner: {})
+            XCTFail("terminal proof replayed by owner")
+        } catch { XCTAssertEqual(error as? Policy.Failure, .spent) }
+    }
+
+    func testTerminalProofRejectsOtherGrantCommitmentAndMalformedWire() async throws {
+        let signer = Curve25519.Signing.PrivateKey(), exporter = SymmetricKey(size: .bits256)
+        let pin = signer.publicKey.rawRepresentation, e = expected()
+        let session = try Policy.ClientSession(expected: e, generation: UUID(),
+            independentlyPinnedSigner: pin, authenticatedExporter: exporter)
+        let context = await session.context, lease = UUID()
+        let bytes = try wire(context, signer: signer, exporter: exporter, lease: lease)
+        let grant = try await session.verify(bytes, readPersistedPin: { pin })
+        let observation = commitment()
+        let ack = try await session.terminalAcknowledgment(expected: observation,
+            readCommitment: { observation }, readPersistedPin: { pin }, verifyOwner: {})
+        let otherLease = UUID()
+        let otherGrant = try wire(context, signer: signer, exporter: exporter, lease: otherLease)
+        for mode in 0..<4 {
+            let verifier = try Policy.TerminalVerifier(context: context,
+                exactIssuedGrant: mode == 0 ? otherGrant : bytes,
+                expectedLease: mode == 0 ? otherLease : lease,
+                expectedChallenge: grant.serverChallenge,
+                authenticatedExporter: exporter, ownerDeadline: grant.deadline)
+            let other = Policy.TerminalCommitment(dispatchID: observation.dispatchID,
+                commitID: mode == 1 ? UUID() : observation.commitID,
+                observationDigest: mode == 2 ? Data(repeating: 1, count: 32) : observation.observationDigest)
+            do {
+                try await verifier.verify(mode == 3 ? ack + Data([0]) : ack,
+                    expected: other, readExpectedCommitment: { other }, verifyOwner: {})
+                XCTFail("accepted substituted terminal proof")
+            } catch { XCTAssertEqual(error as? Policy.Failure, .invalidTerminal) }
+            do {
+                try await verifier.verify(ack, expected: observation,
+                    readExpectedCommitment: { observation }, verifyOwner: {})
+                XCTFail("retried failed verifier")
+            } catch { XCTAssertEqual(error as? Policy.Failure, .spent) }
+        }
+    }
+
+    func testTerminalProofRefusesDriftAndExpiryAndPreGrantUse() async throws {
+        final class Clock: @unchecked Sendable { var value = ContinuousClock().now }
+        let signer = Curve25519.Signing.PrivateKey(), exporter = SymmetricKey(size: .bits256)
+        let pin = signer.publicKey.rawRepresentation, observation = commitment()
+        let clock = Clock()
+        for mode in 0..<4 {
+            let session = try Policy.ClientSession(expected: expected(), generation: UUID(),
+                independentlyPinnedSigner: pin, authenticatedExporter: exporter, now: { clock.value })
+            if mode != 0 {
+                let context = await session.context
+                let bytes = try wire(context, signer: signer, exporter: exporter, lifetime: 100)
+                _ = try await session.verify(bytes, readPersistedPin: { pin })
+            }
+            if mode == 3 { clock.value = clock.value.advanced(by: .milliseconds(101)) }
+            let changed = commitment()
+            var reads = 0
+            do {
+                _ = try await session.terminalAcknowledgment(expected: observation,
+                    readCommitment: {
+                        reads += 1
+                        return mode == 1 && reads == 2 ? changed : observation
+                    }, readPersistedPin: { mode == 2 ? Data(repeating: 1, count: 32) : pin }, verifyOwner: {})
+                XCTFail("accepted unverified/changed/expired evidence")
+            } catch {
+                XCTAssertEqual(error as? Policy.Failure,
+                    mode == 0 ? .spent : mode == 1 ? .changedCommitment : mode == 2 ? .pinChanged : .expired)
+            }
+            do {
+                _ = try await session.terminalAcknowledgment(expected: observation,
+                    readCommitment: { observation }, readPersistedPin: { pin }, verifyOwner: {})
+                XCTFail("retried failed terminal proof")
+            } catch { XCTAssertEqual(error as? Policy.Failure, .spent) }
+        }
+    }
+
+
+    func testTerminalOwnerDriftExpiryAndWrongExporter() async throws {
+        final class Clock: @unchecked Sendable { var value = ContinuousClock().now }
+        let clock = Clock(), signer = Curve25519.Signing.PrivateKey(), exporter = SymmetricKey(size: .bits256)
+        let pin = signer.publicKey.rawRepresentation, observation = commitment()
+        let session = try Policy.ClientSession(expected: expected(), generation: UUID(),
+            independentlyPinnedSigner: pin, authenticatedExporter: exporter, now: { clock.value })
+        let context = await session.context, lease = UUID()
+        let bytes = try wire(context, signer: signer, exporter: exporter, lease: lease)
+        let grant = try await session.verify(bytes, readPersistedPin: { pin })
+        let ack = try await session.terminalAcknowledgment(expected: observation,
+            readCommitment: { observation }, readPersistedPin: { pin }, verifyOwner: {})
+        XCTAssertThrowsError(try Policy.TerminalVerifier(context: context, exactIssuedGrant: bytes,
+            expectedLease: lease, expectedChallenge: grant.serverChallenge,
+            authenticatedExporter: SymmetricKey(size: .bits256), ownerDeadline: grant.deadline,
+            now: { clock.value }))
+        enum OwnerLost: Error { case lost }
+        for mode in 0..<3 {
+            let verifier = try Policy.TerminalVerifier(context: context, exactIssuedGrant: bytes,
+                expectedLease: lease, expectedChallenge: grant.serverChallenge,
+                authenticatedExporter: exporter, ownerDeadline: grant.deadline, now: { clock.value })
+            let changed = commitment()
+            var reads = 0, checks = 0
+            do {
+                try await verifier.verify(ack, expected: observation, readExpectedCommitment: {
+                    reads += 1
+                    return mode == 0 && reads == 2 ? changed : observation
+                }, verifyOwner: {
+                    checks += 1
+                    if mode == 1 && checks == 2 { throw OwnerLost.lost }
+                    if mode == 2 && checks == 3 { clock.value = grant.deadline }
+                })
+                XCTFail("settled after owner/commitment drift or expiry")
+            } catch {
+                if mode == 1 { XCTAssertTrue(error is OwnerLost) }
+                else { XCTAssertEqual(error as? Policy.Failure, mode == 0 ? .changedCommitment : .expired) }
+            }
+            do {
+                try await verifier.verify(ack, expected: observation,
+                    readExpectedCommitment: { observation }, verifyOwner: {})
+                XCTFail("retried spent verifier")
+            } catch { XCTAssertEqual(error as? Policy.Failure, .spent) }
+        }
+    }
+
+    func testDuplicateGrantInvalidatesPendingTerminalAuthority() async throws {
+        let signer = Curve25519.Signing.PrivateKey(), exporter = SymmetricKey(size: .bits256)
+        let pin = signer.publicKey.rawRepresentation
+        let session = try Policy.ClientSession(expected: expected(), generation: UUID(),
+            independentlyPinnedSigner: pin, authenticatedExporter: exporter)
+        let context = await session.context
+        let bytes = try wire(context, signer: signer, exporter: exporter)
+        _ = try await session.verify(bytes, readPersistedPin: { pin })
+        do { _ = try await session.verify(bytes, readPersistedPin: { pin }); XCTFail("grant replay") }
+        catch { XCTAssertEqual(error as? Policy.Failure, .spent) }
+        let observation = commitment()
+        do {
+            _ = try await session.terminalAcknowledgment(expected: observation,
+                readCommitment: { observation }, readPersistedPin: { pin }, verifyOwner: {})
+            XCTFail("terminal authority survived duplicate grant")
+        } catch { XCTAssertEqual(error as? Policy.Failure, .spent) }
+    }
+
 }
