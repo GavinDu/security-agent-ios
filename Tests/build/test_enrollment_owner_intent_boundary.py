@@ -98,11 +98,6 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
                 self.assertNotIn(token, body)
         self.assertIn("HistoricalReservation", recovery)
         self.assertNotIn("SecItemAdd(", recovery)
-        self.assertIn("EnrollmentTerminalObservationPolicy.VerifiedObservation", recovery)
-        self.assertIn("EnrollmentTerminalObservationPolicy.inspectUnderCustody(", recovery)
-        self.assertLess(recovery.index("acquireCredentialMutationLease()"),
-                        recovery.index("inspectUnderCustody("))
-        self.assertIn("withExtendedLifetime(lease)", recovery)
         gate = source.split("static func requireCredentialStartupClear", 1)[1].split("private static func pskStageExists", 1)[0]
         self.assertIn("rotationRecordExists(enrollmentActivationAccount)", gate)
         for path in (ROOT / "ios").rglob("*.swift"):
@@ -325,6 +320,12 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
             for token in ("SecItemDelete(", "SecItemUpdate(", "SharedProfileStore.save", "startVPNTunnel("):
                 self.assertNotIn(token, body)
         self.assertNotIn("SecItemAdd(", recovery)
+        self.assertIn("EnrollmentTerminalObservationPolicy.VerifiedObservation", recovery)
+        self.assertIn("EnrollmentTerminalObservationPolicy.inspectUnderCustody(", recovery)
+        self.assertLess(recovery.index("acquireCredentialMutationLease()"),
+                        recovery.index("inspectUnderCustody("))
+        self.assertIn("withExtendedLifetime(lease)", recovery)
+        self.assertLess(recovery.index("handles = nil"), recovery.index("inspectUnderCustody("))
         gate = source.split("static func requireCredentialStartupClear", 1)[1].split("private static func pskStageExists", 1)[0]
         self.assertIn("rotationRecordExists(enrollmentTerminalObservationAccount)", gate)
         policy = (ROOT / "Shared/EnrollmentNativeDispatchPolicy.swift").read_text()
