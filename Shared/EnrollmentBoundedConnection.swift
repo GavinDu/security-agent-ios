@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Network
 
 /// Owns exactly one already-authenticated, started stream. This adapter
@@ -16,6 +17,7 @@ actor EnrollmentBoundedConnection {
     private var phase = Phase.initial
     private var eof = false
     private var continuationDeadline: ContinuousClock.Instant?
+    private var continuationGrantDigest: Data?
     private let finalSendCallback: (@Sendable (Data, @escaping @Sendable (Result<Void, Error>) -> Void) -> Void)?
     private let sendCallback: @Sendable (Data, @escaping @Sendable (Result<Void, Error>) -> Void) -> Void
     private let readCallback: @Sendable (Int, @escaping @Sendable (Result<Chunk, Error>) -> Void) -> Void
@@ -123,6 +125,7 @@ actor EnrollmentBoundedConnection {
             let length = prefix.dropFirst(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
             guard (1...8192).contains(length) else { throw Failure.invalidFrame }
             let payload = try await readContinuationExact(Int(length), deadline: deadline)
+            continuationGrantDigest = Data(SHA256.hash(data: payload))
             phase = .continuationGrantReady
             return payload
         } catch {
@@ -158,6 +161,36 @@ actor EnrollmentBoundedConnection {
             receive(1, done)
         }
         guard chunk.eof, chunk.data?.isEmpty ?? true else { throw Failure.invalidFrame }
+    }
+
+    /// Compose transport with the pinned receipt verifier. The exact
+    /// received grant must equal the independently verified grant, and
+    /// the same acknowledgment bytes are used for send and verification.
+    /// The trusted owner must maintain actual local/remote custody, not
+    /// treat these callbacks as a fence. Result is historical evidence only.
+    func receiveVerifiedContinuationSettlement(_ acknowledgment: Data,
+        grant: EnrollmentContinuationGrantPolicy.VerifiedGrant,
+        expected: EnrollmentContinuationGrantPolicy.TerminalCommitment,
+        readPersistedPin: () throws -> Data, verifyOwner: () throws -> Void)
+        async throws -> EnrollmentContinuationGrantPolicy.VerifiedSettlement {
+        guard phase == .continuationGrantReady, !closer.isClosed,
+              continuationGrantDigest == grant.transcriptDigest else {
+            close(); throw Failure.wrongPhase
+        }
+        // No suspension before the one-shot transport transition.
+        do {
+            try Task.checkCancellation()
+            try verifyOwner()
+            guard try readPersistedPin() == grant.receipt.signingPublicKey else {
+                throw EnrollmentContinuationGrantPolicy.Failure.pinChanged
+            }
+            let bytes = try await receiveContinuationSettlement(acknowledgment, deadline: grant.deadline)
+            return try EnrollmentContinuationGrantPolicy.verifySettlement(bytes, grant: grant,
+                exactAcknowledgment: acknowledgment, expected: expected,
+                readPersistedPin: readPersistedPin, verifyOwner: verifyOwner)
+        } catch {
+            phase = .terminal; close(); throw error
+        }
     }
 
     /// Settlement-required path: one SACA half-close, exactly one bounded

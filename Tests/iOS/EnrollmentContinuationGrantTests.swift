@@ -483,4 +483,76 @@ final class EnrollmentContinuationGrantTests: XCTestCase {
         }
     }
 
+
+    private final class SettlementStreamFixture: @unchecked Sendable {
+        private let lock = NSLock()
+        private var bytes: Data
+        init(grant: Data, settlement: Data) {
+            func frame(_ magic: String, _ payload: Data) -> Data {
+                var result = Data(magic.utf8)
+                let length = UInt32(payload.count)
+                for shift in stride(from: 24, through: 0, by: -8) {
+                    result.append(UInt8(truncatingIfNeeded: length >> shift))
+                }
+                return result + payload
+            }
+            bytes = frame("SACG", grant) + frame("SACS", settlement)
+        }
+        func next(_ maximum: Int) -> EnrollmentBoundedConnection.Chunk {
+            lock.lock(); defer { lock.unlock() }
+            if bytes.isEmpty { return .init(data: nil, eof: true) }
+            let count = min(maximum, bytes.count)
+            let chunk = Data(bytes.prefix(count))
+            bytes.removeFirst(count)
+            return .init(data: chunk, eof: false)
+        }
+    }
+
+    func testSameStreamSignedSettlementRejectsSubstitutedGrantOrAcknowledgment() async throws {
+        let signer = Curve25519.Signing.PrivateKey(), exporter = SymmetricKey(size: .bits256)
+        let pin = signer.publicKey.rawRepresentation, observation = commitment()
+        for mode in 0..<4 {
+            let session = try Policy.ClientSession(expected: expected(), generation: UUID(),
+                independentlyPinnedSigner: pin, authenticatedExporter: exporter)
+            let context = await session.context
+            let bytes = try wire(context, signer: signer, exporter: exporter)
+            let grant = try await session.verify(bytes, readPersistedPin: { pin })
+            let acknowledgment = try await session.terminalAcknowledgment(expected: observation,
+                readCommitment: { observation }, readPersistedPin: { pin }, verifyOwner: {})
+            let verifier = try Policy.TerminalVerifier(context: context, exactIssuedGrant: bytes,
+                expectedLease: grant.leaseID, expectedChallenge: grant.serverChallenge,
+                authenticatedExporter: exporter, ownerDeadline: grant.deadline)
+            var record: Data?
+            let settlement = try await verifier.verifyAndSettle(acknowledgment, expected: observation,
+                readExpectedCommitment: { observation }, signingKey: signer, readPersistedSigner: { pin },
+                verifyOwner: {}, readRecord: { _ in record }, insertIfAbsent: { _, bytes in
+                    record = bytes; return .inserted
+                })
+            let other = try wire(context, signer: signer, exporter: exporter)
+            let sent = mode == 2 ? acknowledgment + Data([0]) : acknowledgment
+            let script = SettlementStreamFixture(grant: mode == 1 ? other : bytes, settlement: settlement)
+            let connection = EnrollmentBoundedConnection(send: { _, done in done(.success(())) },
+                read: { maximum, done in done(.success(script.next(maximum))) }, close: {},
+                finalSend: { frame, done in
+                    if mode == 1 || mode == 3 { XCTFail("sent after wrong grant or pin") }
+                    XCTAssertEqual(Data(frame.dropFirst(8)), sent)
+                    done(.success(()))
+                })
+            _ = try await connection.receiveContinuationGrant(context.requestFrame(), deadline: grant.deadline)
+            do {
+                let result = try await connection.receiveVerifiedContinuationSettlement(sent, grant: grant,
+                    expected: observation, readPersistedPin: { mode == 3 ? Data([0]) : pin }, verifyOwner: {})
+                XCTAssertEqual(mode, 0)
+                XCTAssertEqual(result.requestID, context.expected.requestID)
+            } catch {
+                XCTAssertNotEqual(mode, 0, "valid receipt rejected: \(error)")
+            }
+            do {
+                _ = try await connection.receiveVerifiedContinuationSettlement(sent, grant: grant,
+                    expected: observation, readPersistedPin: { pin }, verifyOwner: {})
+                XCTFail("same stream reused")
+            } catch EnrollmentBoundedConnection.Failure.wrongPhase {}
+        }
+    }
+
 }
