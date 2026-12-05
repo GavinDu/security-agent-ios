@@ -345,6 +345,7 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         self.assertLess(owner.index("session = try makeSession()"), owner.index("io.loadAll"))
         proof = owner.split("func runProof(", 1)[1].split("func run(expected:", 1)[0]
         for token in ("preparation.context", "preparation.commitment", "deadline: preparation.deadline",
+                      "leaseID: preparation.leaseID", "try readFence() == scope",
                       "try preparation.prepare(", "SharedKeychain.readEnrollmentTerminalSigningPin(",
                       "try result.get()", "try preparation.takePrepared()", "preparation.invalidate()"):
             self.assertIn(token, proof)

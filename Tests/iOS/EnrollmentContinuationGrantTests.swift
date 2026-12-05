@@ -1,4 +1,5 @@
 import Foundation
+import NetworkExtension
 import CryptoKit
 import XCTest
 @testable import AgentApp
@@ -332,6 +333,58 @@ final class EnrollmentContinuationGrantTests: XCTestCase {
                 result: mode == 4 ? .failure(CancellationError()) : .success(()),
                 verifyOwner: {}, completed: { result = $0 })
             XCTAssertThrowsError(try XCTUnwrap(result).get())
+            XCTAssertThrowsError(try preparation.takePrepared())
+        }
+    }
+
+
+    @MainActor
+    func testCallbackOwnerReleasesProofOnlyAfterSuccessfulPostReadback() async throws {
+        let signer = Curve25519.Signing.PrivateKey(), exporter = SymmetricKey(size: .bits256)
+        let pin = signer.publicKey.rawRepresentation, observation = try recoveredObservation()
+        let commitment = Policy.TerminalCommitment(dispatchID: observation.dispatchID, commitID: observation.commitID,
+            observationDigest: observation.observationDigest)
+        enum Drift: Error { case postRead }
+        for failPostRead in [false, true] {
+            let session = try Policy.ClientSession(expected: expected(), generation: UUID(),
+                independentlyPinnedSigner: pin, authenticatedExporter: exporter)
+            let context = await session.context
+            let grantBytes = try wire(context, signer: signer, exporter: exporter)
+            let grant = try await session.verify(grantBytes, readPersistedPin: { pin })
+            let preparation = try await session.transferTerminalPreparation(expected: commitment)
+            var io = NativeVPNOperations()
+            let manager = NETunnelProviderManager()
+            let protocolConfig = NETunnelProviderProtocol()
+            protocolConfig.providerBundleIdentifier = AgentConstants.tunnelBundleID
+            manager.protocolConfiguration = protocolConfig
+            io.readStatus = { _ in .disconnected }
+            io.schedule = { _, _ in }
+            io.loadAll = { $0([manager], nil) }
+            var postRead = false
+            let owner = EnrollmentTerminalCallbackOwner(io: io)
+            let result: Result<Data, Error> = await withCheckedContinuation { continuation in
+                owner.runProof(preparation: preparation, makeSession: {
+                    .init(inspect: { read, inspect in
+                        XCTAssertNotNil(try read())
+                        try inspect(observation)
+                        if failPostRead { throw Drift.postRead }
+                        XCTAssertNotNil(try read())
+                        postRead = true
+                    })
+                }, readPersistedPin: { pin }, verifyOwner: {}, completed: { result in
+                    if case .success = result { XCTAssertTrue(postRead) }
+                    continuation.resume(returning: result)
+                })
+            }
+            if failPostRead {
+                XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is Drift) }
+            } else {
+                let proof = try result.get()
+                let verifier = try Policy.TerminalVerifier(context: context, exactIssuedGrant: grantBytes,
+                    expectedLease: grant.leaseID, expectedChallenge: grant.serverChallenge,
+                    authenticatedExporter: exporter, ownerDeadline: grant.deadline)
+                try await verifier.verify(proof, expected: commitment, readExpectedCommitment: { commitment }, verifyOwner: {})
+            }
             XCTAssertThrowsError(try preparation.takePrepared())
         }
     }
