@@ -197,6 +197,68 @@ pub(crate) fn write_freshness_response(mut stream: UnixStream, payload: &[u8], e
     stream.shutdown(std::net::Shutdown::Write).map_err(|_| WriteError::Io)
 }
 
+/// Read an exact SAPC initial frame without EOF: the same authenticated
+/// connection must remain open for the subsequent terminal acknowledgment.
+/// No input-sized allocation and no extension of the original deadline.
+pub(crate) fn read_continuation_request(mut stream: UnixStream, deadline: Instant)
+    -> Result<(crate::freshness::ContinuationRequest, UnixStream), ReadError>
+{
+    stream.set_nonblocking(true).map_err(|_| ReadError::Io)?;
+    let mut frame = [0u8; crate::freshness::FRESHNESS_FRAME_LEN];
+    read_all_before(&mut stream, &mut frame, deadline)?;
+    let request = crate::freshness::ContinuationRequest::decode(&frame)
+        .map_err(|_| ReadError::InvalidFrame)?;
+    Ok((request, stream))
+}
+
+/// Distinct bounded grant frame, deliberately no half-close. The terminal
+/// acknowledgment is still outstanding. The owner retains the descriptor.
+pub(crate) fn write_continuation_grant(stream: &mut UnixStream, payload: &[u8], expires: Instant)
+    -> Result<(), WriteError>
+{
+    if payload.is_empty() || payload.len() > MAX_FRESHNESS_RESPONSE {
+        return Err(WriteError::InvalidLength);
+    }
+    let deadline = expires.min(Instant::now().checked_add(MAX_BUDGET).ok_or(WriteError::Deadline)?);
+    stream.set_nonblocking(true).map_err(|_| WriteError::Io)?;
+    let length = (payload.len() as u32).to_be_bytes();
+    for mut part in [b"SACG".as_slice(), length.as_slice(), payload] {
+        while !part.is_empty() {
+            let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+                .ok_or(WriteError::Deadline)?;
+            match stream.write(part) {
+                Ok(0) => return Err(WriteError::Io),
+                Ok(n) => part = &part[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock =>
+                    std::thread::sleep(left.min(Duration::from_millis(1))),
+                Err(_) => return Err(WriteError::Io),
+            }
+        }
+    }
+    if Instant::now() >= deadline { return Err(WriteError::Deadline); }
+    Ok(())
+}
+
+/// Read one SACA terminal frame with exact EOF on the original connection.
+/// The bytes are untrusted until the independent authenticated backend
+/// verifies them against the entire exact issued grant and lease scope.
+pub(crate) fn read_continuation_ack(stream: &mut UnixStream, expires: Instant)
+    -> Result<Vec<u8>, ReadError>
+{
+    stream.set_nonblocking(true).map_err(|_| ReadError::Io)?;
+    let mut prefix = [0u8; 8];
+    read_all_before(stream, &mut prefix, expires)?;
+    if &prefix[..4] != b"SACA" { return Err(ReadError::InvalidFrame); }
+    let length = u32::from_be_bytes(prefix[4..].try_into().map_err(|_| ReadError::InvalidFrame)?) as usize;
+    if length == 0 || length > MAX_FRESHNESS_RESPONSE { return Err(ReadError::InvalidFrame); }
+    let mut bytes = vec![0; length];
+    read_all_before(stream, &mut bytes, expires)?;
+    let mut extra = [0u8; 1];
+    if read_response_before(stream, &mut extra, expires)? != 0 { return Err(ReadError::TrailingData); }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -146,6 +146,65 @@ pub fn authorize_freshness(stream: UnixStream, grant: LocalFreshnessGrant, budge
     Ok(AuthorizedFreshness { request, stream, expires: grant.expires })
 }
 
+/// Independent trusted approval for duplex continuation. The owner must
+/// mint a fresh unpredictable lease ID and prevent issuance replay. Neither
+/// SAPC input nor an existing one-shot freshness grant can supply authority.
+pub struct LocalContinuationGrant {
+    peer: PeerIdentity,
+    expected: crate::freshness::ContinuationRequest,
+    lease_id: [u8; 16],
+    expires: Instant,
+}
+
+impl LocalContinuationGrant {
+    pub fn from_trusted_approval(peer: PeerIdentity, expected: crate::freshness::ContinuationRequest,
+        lease_id: [u8; 16], lifetime: Duration) -> Result<Self, AuthError>
+    {
+        if !crate::nonzero(&lease_id) { return Err(AuthError::WrongIntent); }
+        if lifetime.is_zero() || lifetime > Duration::from_secs(30) {
+            return Err(AuthError::InvalidLifetime);
+        }
+        let expires = Instant::now().checked_add(lifetime).ok_or(AuthError::InvalidLifetime)?;
+        Ok(Self { peer, expected, lease_id, expires })
+    }
+}
+
+pub struct AuthorizedContinuation {
+    request: crate::freshness::ContinuationRequest,
+    lease_id: [u8; 16],
+    stream: UnixStream,
+    expires: Instant,
+}
+
+impl AuthorizedContinuation {
+    pub(crate) fn into_parts(self) -> Option<(crate::freshness::ContinuationRequest, [u8; 16], UnixStream, Instant)> {
+        if Instant::now() >= self.expires { return None; }
+        Some((self.request, self.lease_id, self.stream, self.expires))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(request: crate::freshness::ContinuationRequest, lease_id: [u8; 16],
+        stream: UnixStream, expires: Instant) -> Self {
+        Self { request, lease_id, stream, expires }
+    }
+}
+
+pub fn authorize_continuation(stream: UnixStream, grant: LocalContinuationGrant, budget: Duration)
+    -> Result<AuthorizedContinuation, AuthError>
+{
+    if budget.is_zero() || budget > stream::MAX_BUDGET {
+        return Err(AuthError::Frame(stream::ReadError::InvalidBudget));
+    }
+    if Instant::now() >= grant.expires { return Err(AuthError::Expired); }
+    if peer_identity(&stream)? != grant.peer { return Err(AuthError::WrongPeer); }
+    let deadline = grant.expires.min(Instant::now().checked_add(budget).ok_or(AuthError::InvalidLifetime)?);
+    let (request, stream) = stream::read_continuation_request(stream, deadline).map_err(AuthError::Frame)?;
+    if Instant::now() >= grant.expires { return Err(AuthError::Expired); }
+    if request != grant.expected { return Err(AuthError::WrongIntent); }
+    if peer_identity(&stream)? != grant.peer { return Err(AuthError::WrongPeer); }
+    Ok(AuthorizedContinuation { request, lease_id: grant.lease_id, stream, expires: grant.expires })
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn peer_identity(stream: &UnixStream) -> Result<PeerIdentity, AuthError> {
     darwin::peer_identity(stream)
@@ -432,4 +491,44 @@ mod freshness_auth_tests {
         assert_eq!(crate::stream::read_freshness_response(client, Duration::from_secs(2)), Ok(b"ok".to_vec()));
     }
 
+}
+
+#[cfg(test)]
+mod continuation_auth_tests {
+    use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn duplex_admission_checks_real_peer_and_exact_frame_without_eof() {
+        use std::io::Write;
+        for changed in [false, true] {
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            let mut frame = crate::freshness::frame();
+            frame[..4].copy_from_slice(b"SAPC");
+            let expected = crate::freshness::ContinuationRequest::decode(&frame).unwrap();
+            let grant = LocalContinuationGrant::from_trusted_approval(peer_identity(&reader).unwrap(),
+                expected, [11; 16], Duration::from_secs(3)).unwrap();
+            if changed { frame[crate::FRAME_LEN] ^= 1; }
+            writer.write_all(&frame).unwrap(); // no half-close
+            let result = authorize_continuation(reader, grant, Duration::from_secs(1));
+            if changed { assert!(matches!(result, Err(AuthError::WrongIntent))); }
+            else {
+                let (request, lease, _, _) = result.unwrap().into_parts().unwrap();
+                assert!(request == expected);
+                assert_eq!(lease, [11; 16]);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_continuation_approval_is_refused() {
+        let mut frame = crate::freshness::frame();
+        frame[..4].copy_from_slice(b"SAPC");
+        let request = crate::freshness::ContinuationRequest::decode(&frame).unwrap();
+        let peer = PeerIdentity { uid: 1, gid: 1 };
+        assert!(matches!(LocalContinuationGrant::from_trusted_approval(peer, request, [0; 16],
+            Duration::from_secs(1)), Err(AuthError::WrongIntent)));
+        assert!(matches!(LocalContinuationGrant::from_trusted_approval(peer, request, [1; 16],
+            Duration::from_secs(31)), Err(AuthError::InvalidLifetime)));
+    }
 }
