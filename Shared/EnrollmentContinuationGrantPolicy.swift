@@ -9,6 +9,7 @@ enum EnrollmentContinuationGrantPolicy {
     enum Failure: Error, Equatable {
         case invalidContext, invalidGrant, invalidSignature, invalidChannel, pinChanged, spent, expired
         case invalidTerminal, changedCommitment
+        case invalidSettlement, alreadySettled, changedSettlement
     }
 
     struct Context: Equatable, Sendable {
@@ -109,6 +110,77 @@ enum EnrollmentContinuationGrantPolicy {
             observationDigest: commitment.observationDigest), limit: 2048)
     }
 
+    /// Exact canonical server settlement record, scoped to the original
+    /// request, verified grant, terminal proof and independent commitment.
+    /// This records an observed settlement, never an activation capability.
+    private struct Settlement: Codable {
+        let version: Int
+        let requestID: UUID
+        let transcriptDigest: Data
+        let leaseID: UUID
+        let terminalDigest: Data
+        let dispatchID: UUID
+        let commitID: UUID
+        let observationDigest: Data
+    }
+
+    private struct SettlementWire: Codable {
+        let version: Int
+        let record: Data
+        let signature: Data
+    }
+
+    struct VerifiedSettlement: Equatable, Sendable {
+        let requestID: UUID
+        let leaseID: UUID
+        let recordDigest: Data
+        fileprivate init(requestID: UUID, leaseID: UUID, record: Data) {
+            self.requestID = requestID; self.leaseID = leaseID; recordDigest = digest(record)
+        }
+    }
+
+    private static func settlementRecord(requestID: UUID, transcript: Data, lease: UUID,
+        acknowledgment: Data, commitment: TerminalCommitment) throws -> Data {
+        guard commitment.valid, (1...8192).contains(acknowledgment.count) else { throw Failure.invalidSettlement }
+        return try encode(Settlement(version: 1, requestID: requestID, transcriptDigest: transcript,
+            leaseID: lease, terminalDigest: digest(acknowledgment), dispatchID: commitment.dispatchID,
+            commitID: commitment.commitID, observationDigest: commitment.observationDigest), limit: 2048)
+    }
+
+    private static func settlementMessage(_ record: Data) -> Data {
+        Data("security-agent/enrollment-continuation/server-settlement/v1\u{0}".utf8) + record
+    }
+
+    /// Client-only verification of a signed historical settlement receipt.
+    /// The grant must have been independently verified, the acknowledgment
+    /// must be the exact bytes actually dispatched on that same stream.
+    /// A valid signature is not proof of current roster liveness.
+    /// No retry, marker deletion, activation or network authority.
+    static func verifySettlement(_ bytes: Data, grant: VerifiedGrant, exactAcknowledgment: Data,
+        expected: TerminalCommitment, readPersistedPin: () throws -> Data,
+        verifyOwner: () throws -> Void, now: () -> ContinuousClock.Instant = { ContinuousClock().now }) throws -> VerifiedSettlement {
+        func check() throws {
+            guard now() < grant.deadline, !Task.isCancelled else { throw Failure.expired }
+            try verifyOwner()
+            guard try readPersistedPin() == grant.receipt.signingPublicKey else { throw Failure.pinChanged }
+            guard now() < grant.deadline, !Task.isCancelled else { throw Failure.expired }
+        }
+        try check()
+        let expectedRecord = try settlementRecord(requestID: grant.receipt.requestID,
+            transcript: grant.transcriptDigest, lease: grant.leaseID,
+            acknowledgment: exactAcknowledgment, commitment: expected)
+        guard (1...8192).contains(bytes.count),
+              let wire = try? JSONDecoder().decode(SettlementWire.self, from: bytes), wire.version == 1,
+              try encode(wire, limit: 8192) == bytes, wire.record == expectedRecord, wire.signature.count == 64
+            else { throw Failure.invalidSettlement }
+        let signer = try Curve25519.Signing.PublicKey(rawRepresentation: grant.receipt.signingPublicKey)
+        guard signer.isValidSignature(wire.signature, for: settlementMessage(wire.record)) else {
+            throw Failure.invalidSignature
+        }
+        try check()
+        return VerifiedSettlement(requestID: grant.receipt.requestID, leaseID: grant.leaseID, record: wire.record)
+    }
+
     /// Mac-side one-shot terminal verifier. Exact issued bytes and lease
     /// scope MUST come from the actual retained Rust owner, not the SACA
     /// payload. This verifies channel possession and the exact commitment
@@ -117,6 +189,8 @@ enum EnrollmentContinuationGrantPolicy {
     /// still belong to the production owner.
     actor TerminalVerifier {
         private let key: SymmetricKey
+        private let context: Context
+        private let issued: Wire
         private let transcript: Data
         private let lease: UUID
         private let challenge: Data
@@ -143,6 +217,8 @@ enum EnrollmentContinuationGrantPolicy {
                     receiptSignature: wire.receiptSignature), using: channel) else { throw Failure.invalidChannel }
             let transcript = digest(exactIssuedGrant)
             self.transcript = transcript
+            self.context = context
+            self.issued = wire
             key = terminalKey(channel, transcript: transcript)
             lease = expectedLease
             challenge = expectedChallenge
@@ -171,6 +247,53 @@ enum EnrollmentContinuationGrantPolicy {
             guard try readExpectedCommitment() == expected else { throw Failure.changedCommitment }
             try verifyOwner()
             try check()
+        }
+
+        /// Verify SACA once, then persist a settlement record under the
+        /// retained authoritative owner. The insert MUST be atomic and
+        /// durable, indexed by original request ID (not a fresh lease).
+        /// Existing or uncertain inserts are recovery-only; no re-sign.
+        /// The injected store is a contract, not an implemented daemon.
+        func verifyAndSettle(_ acknowledgment: Data, expected: TerminalCommitment,
+            readExpectedCommitment: () throws -> TerminalCommitment,
+            signingKey: Curve25519.Signing.PrivateKey, readPersistedSigner: () throws -> Data,
+            verifyOwner: () throws -> Void, readRecord: (UUID) throws -> Data?,
+            insertIfAbsent: (UUID, Data) throws -> ImmutableIdentityInstaller.InsertResult) throws -> Data {
+            // Verification consumes this actor even when later persistence fails.
+            try verify(acknowledgment, expected: expected, readExpectedCommitment: readExpectedCommitment,
+                verifyOwner: verifyOwner)
+            let pin = signingKey.publicKey.rawRepresentation
+            let requestID = context.expected.requestID
+            func checkCurrent() throws {
+                try check()
+                try verifyOwner()
+                guard try readPersistedSigner() == pin else { throw Failure.pinChanged }
+                guard try readExpectedCommitment() == expected else { throw Failure.changedCommitment }
+                try verifyOwner()
+                try check()
+            }
+            try checkCurrent()
+            guard signingKey.publicKey.isValidSignature(issued.signature, for: signingMessage(issued.grant)) else {
+                throw Failure.invalidSignature
+            }
+            _ = try VerifiedEnrollmentReceiptPolicy.verify(receiptBytes: issued.receipt,
+                signature: issued.receiptSignature, trust: .init(signingPublicKey: pin, expected: context.expected))
+            let record = try settlementRecord(requestID: requestID, transcript: transcript, lease: lease,
+                acknowledgment: acknowledgment, commitment: expected)
+            if let existing = try readRecord(requestID) {
+                throw existing == record ? Failure.alreadySettled : Failure.changedSettlement
+            }
+            try checkCurrent()
+            let result = try insertIfAbsent(requestID, record)
+            try checkCurrent()
+            guard try readRecord(requestID) == record else { throw Failure.changedSettlement }
+            guard result == .inserted else { throw Failure.alreadySettled }
+            let signature = try signingKey.signature(for: settlementMessage(record))
+            let bytes = try encode(SettlementWire(version: 1, record: record, signature: signature), limit: 8192)
+            try checkCurrent()
+            guard try readRecord(requestID) == record else { throw Failure.changedSettlement }
+            try checkCurrent()
+            return bytes
         }
 
         func abandon() { spent = true }
