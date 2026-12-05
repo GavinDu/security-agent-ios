@@ -1359,6 +1359,64 @@ mod continuation_tests {
     }
 
     #[test]
+    fn missing_terminal_eof_expires_and_quarantines() {
+        let (request, mut backend) = fixture();
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let expires = Instant::now() + Duration::from_millis(300);
+        let auth = crate::local_auth::AuthorizedContinuation::fixture(request, [11; 16], server, expires);
+        let worker = std::thread::spawn(move || {
+            client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut grant = [0u8; 21];
+            client.read_exact(&mut grant).unwrap();
+            assert_eq!(&grant[..8], b"SACG\x00\x00\x00\x0d");
+            client.write_all(b"SACA\x00\x00\x00\x10fixture terminal").unwrap();
+            // Never half-close: keep the socket alive until server closes it.
+            let mut tail = Vec::new();
+            client.read_to_end(&mut tail).unwrap();
+            assert!(tail.is_empty());
+        });
+        let mut gate = OwnerGate::new([2; 16]).unwrap();
+        assert_eq!(gate.serve_continuation(auth, &mut backend), ContinuationResult::Quarantined);
+        worker.join().unwrap();
+        assert_eq!(backend.terminal_calls, 0);
+        assert!(matches!(gate.state, State::Quarantined));
+    }
+
+    #[test]
+    fn backend_unwind_quarantines_and_closes_connection() {
+        struct Panicking(Backend);
+        impl ContinuationBackend for Panicking {
+            fn observe(&mut self, request: &freshness::ContinuationRequest, expires: Instant)
+                -> Result<FreshnessObservation, FreshnessBackendFailure>
+            {
+                self.0.observe(request, expires)
+            }
+            fn issue_grant(&mut self, _: &freshness::ContinuationRequest, _: Id,
+                _: &FreshnessObservation, _: Instant) -> Result<Vec<u8>, FreshnessBackendFailure>
+            { panic!("fixture backend panic") }
+            fn verify_terminal(&mut self, _: &freshness::ContinuationRequest, _: Id,
+                _: &FreshnessObservation, _: &[u8], _: &[u8], _: Instant)
+                -> Result<(), FreshnessBackendFailure>
+            { unreachable!() }
+        }
+        let (request, backend) = fixture();
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let auth = crate::local_auth::AuthorizedContinuation::fixture(request, [11; 16], server,
+            Instant::now() + Duration::from_secs(3));
+        let mut gate = OwnerGate::new([2; 16]).unwrap();
+        let mut backend = Panicking(backend);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            gate.serve_continuation(auth, &mut backend)
+        }));
+        assert!(result.is_err());
+        assert!(matches!(gate.state, State::Quarantined));
+        client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut bytes = Vec::new();
+        client.read_to_end(&mut bytes).unwrap();
+        assert!(bytes.is_empty());
+    }
+
+    #[test]
     fn expired_approval_refused_before_observation() {
         let (request, mut backend) = fixture();
         let (server, _client) = UnixStream::pair().unwrap();
