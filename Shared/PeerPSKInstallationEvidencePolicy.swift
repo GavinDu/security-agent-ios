@@ -84,6 +84,15 @@ enum PeerPSKInstallationEvidencePolicy {
             using: proofKey(secret: secret, expected: assertion.expected)))
     }
 
+    /// Verify an independently obtained installed-secret proof without
+    /// exporting the local staged secret or using an ordinary byte compare.
+    static func acceptsProof(_ proof: Data, assertion: Assertion, secret: Data) throws -> Bool {
+        guard proof.count == 32, secret.count == 32, secret.contains(where: { $0 != 0 }) else { return false }
+        let bytes = try canonicalAssertion(assertion)
+        return HMAC<SHA256>.isValidAuthenticationCode(proof, authenticating: proofMessage(bytes),
+            using: proofKey(secret: secret, expected: assertion.expected))
+    }
+
     static func signingMessage(assertionBytes: Data, proof: Data) -> Data {
         // Fixed 32-byte proof, followed by the canonical assertion.
         Data("security-agent/psk-installation-assertion/v1\u{0}".utf8) + proof + assertionBytes

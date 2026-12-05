@@ -146,3 +146,19 @@ class PeerPSKBindingBoundaryTests(unittest.TestCase):
         for token in ("SecItemUpdate(", "SecItemDelete(", "UserDefaults"):
             self.assertNotIn(token, store)
         self.assertIn("mac_psk_issuer_smoke.swift", (ROOT / ".github/workflows/validate.yml").read_text())
+
+    def test_mac_installation_assertion_requires_ack_and_independent_readback(self):
+        source = (ROOT / "macos/AgentMac/MacPSKIssuerSession.swift").read_text()
+        attest = source.split("func confirmAndAttestInstallation(", 1)[1]
+        for token in ("try await confirmStage(code)", "expected.requirement == receipt.requirement",
+                      "expected.challenge != context.challenge", "try readInstalledProof(expected)",
+                      "PeerPSKInstallationEvidencePolicy.acceptsProof(", "try observe() == proof",
+                      "try checkStage(exact)", "signingKey.signature"):
+            self.assertIn(token, attest)
+        self.assertLess(attest.index("try await confirmStage(code)"), attest.index("try readInstalledProof(expected)"))
+        self.assertLess(attest.index("let proof = try observe()"), attest.index("signingKey.signature"))
+        for token in ("SecItemAdd(", "SecItemDelete(", "UserDefaults", "PeerPSKInstallationEvidencePolicy.makeProof("):
+            self.assertNotIn(token, attest)
+        for path in (ROOT / "macos").rglob("*.swift"):
+            if path.name != "MacPSKIssuerSession.swift":
+                self.assertNotIn("confirmAndAttestInstallation(", path.read_text())
