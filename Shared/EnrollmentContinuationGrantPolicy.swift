@@ -282,7 +282,7 @@ enum EnrollmentContinuationGrantPolicy {
         func abandon() { spent = true; terminalGrant = nil }
 
         func verify(_ bytes: Data, readPersistedPin: () throws -> Data) throws -> VerifiedGrant {
-            guard !spent else { throw Failure.spent }
+            guard !spent else { terminalGrant = nil; throw Failure.spent }
             spent = true
             try check(deadline)
             guard try readPersistedPin() == pin else { throw Failure.pinChanged }
