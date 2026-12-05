@@ -17,6 +17,7 @@ import urllib.request
 REPOSITORY = "GavinDu/security-agent-ios"
 # Add further branches only in a reviewed PR with exact merge/tree evidence.
 CANDIDATES = (
+    ("feature/enrollment-continuation-grant", 308),
     ("feature/enrollment-terminal-observation", 306),
     ("feature/enrollment-fresh-preparation", 304),
     ("feature/enrollment-phase-coordinator", 303),

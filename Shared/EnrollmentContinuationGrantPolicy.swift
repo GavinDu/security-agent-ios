@@ -88,10 +88,11 @@ enum EnrollmentContinuationGrantPolicy {
     }
 
     private static func validGrant(_ grant: Grant, context: Context, receipt: Data) throws -> Bool {
-        grant.version == 1 && grant.leaseID.uuidString != "00000000-0000-0000-0000-000000000000" &&
+        let requestDigest = digest(try context.requestFrame())
+        return grant.version == 1 && grant.leaseID.uuidString != "00000000-0000-0000-0000-000000000000" &&
             grant.serverChallenge.count == 32 && grant.serverChallenge.contains(where: { $0 != 0 }) &&
             grant.serverChallenge != context.clientNonce && (1...30_000).contains(grant.lifetimeMilliseconds) &&
-            grant.requestDigest == digest(try context.requestFrame()) && grant.receiptDigest == digest(receipt)
+            grant.requestDigest == requestDigest && grant.receiptDigest == digest(receipt)
     }
 
     /// Mac issuer primitive. Caller supplies actual approved context and
@@ -150,8 +151,9 @@ enum EnrollmentContinuationGrantPolicy {
             pin = independentlyPinnedSigner
             key = try channelKey(authenticatedExporter, context: context)
             self.now = now
-            started = now()
-            deadline = started.advanced(by: .seconds(30))
+            let start = now()
+            started = start
+            deadline = start.advanced(by: .seconds(30))
         }
 
         func abandon() { spent = true }

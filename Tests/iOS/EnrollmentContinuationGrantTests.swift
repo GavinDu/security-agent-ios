@@ -51,14 +51,14 @@ final class EnrollmentContinuationGrantTests: XCTestCase {
     func testIndependentNonceGenerationPinAndChannel() async throws {
         let e = expected(), signer = Curve25519.Signing.PrivateKey(), exporter = SymmetricKey(size: .bits256)
         let pin = signer.publicKey.rawRepresentation
-        for mode in 0..<5 {
+        for mode in 0..<6 {
             let generation = UUID()
             let session = try Policy.ClientSession(expected: e, generation: generation,
                 independentlyPinnedSigner: pin, authenticatedExporter: exporter)
             let c = await session.context
             let wrong = Policy.Context(expected: e, generation: mode == 0 ? UUID() : generation,
                 clientNonce: mode == 1 ? Data(repeating: 6, count: 32) : c.clientNonce)
-            let bytes = try wire(wrong, signer: signer,
+            let bytes = try wire(wrong, signer: mode == 5 ? Curve25519.Signing.PrivateKey() : signer,
                 exporter: mode == 2 ? SymmetricKey(size: .bits256) : exporter)
             var reads = 0
             do {
@@ -69,7 +69,7 @@ final class EnrollmentContinuationGrantTests: XCTestCase {
                 XCTFail("invalid grant accepted: \(mode)")
             } catch {
                 XCTAssertEqual(error as? Policy.Failure,
-                    mode == 2 ? .invalidChannel : mode == 3 ? .pinChanged : .invalidGrant)
+                    mode == 2 ? .invalidChannel : mode == 3 ? .pinChanged : mode == 5 ? .invalidSignature : .invalidGrant)
             }
             do { _ = try await session.verify(bytes, readPersistedPin: { pin }); XCTFail("reused") }
             catch { XCTAssertEqual(error as? Policy.Failure, .spent) }
