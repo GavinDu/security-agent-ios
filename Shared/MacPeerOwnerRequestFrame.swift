@@ -63,4 +63,14 @@ enum MacPeerOwnerRequestFrame {
         bytes.append(nonce)
         return bytes.count == freshnessByteCount ? bytes : nil
     }
+
+    /// Distinct duplex request; never accepted by the SAPF EOF service.
+    static func encodeContinuation(requestID: UUID, daemonGeneration: UUID, rosterEpoch: UUID,
+        expectedRevision: UInt64, serverPublicKey: String, clientPublicKey: String, nonce: Data) -> Data? {
+        guard var bytes = encodeFreshness(requestID: requestID, daemonGeneration: daemonGeneration,
+            rosterEpoch: rosterEpoch, expectedRevision: expectedRevision,
+            serverPublicKey: serverPublicKey, clientPublicKey: clientPublicKey, nonce: nonce) else { return nil }
+        bytes[3] = 0x43 // SAPC
+        return bytes
+    }
 }
