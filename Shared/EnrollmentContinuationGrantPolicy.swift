@@ -244,6 +244,102 @@ enum EnrollmentContinuationGrantPolicy {
         return wire
     }
 
+    /// Transfer the terminal secret once from the grant actor to the
+    /// synchronous native custody owner. Lock guards only private state;
+    /// never hold it across a callback. No network or activation authority.
+    /// The owner may release the proof only after successful post-readback.
+    final class TerminalPreparation: @unchecked Sendable {
+        let context: Context
+        let leaseID: UUID
+        let deadline: ContinuousClock.Instant
+        let commitment: TerminalCommitment
+        private let pin: Data
+        private let key: SymmetricKey
+        private let transcript: Data
+        private let challenge: Data
+        private let now: @Sendable () -> ContinuousClock.Instant
+        private enum State { case ready, preparing, prepared(Data), spent }
+        private let lock = NSLock()
+        private var state: State = .ready
+
+        fileprivate init(context: Context, grant: VerifiedGrant, pin: Data, key: SymmetricKey,
+                         commitment: TerminalCommitment, now: @escaping @Sendable () -> ContinuousClock.Instant) {
+            self.context = context; leaseID = grant.leaseID; deadline = grant.deadline
+            self.commitment = commitment; self.pin = pin; self.key = key
+            transcript = grant.transcriptDigest; challenge = grant.serverChallenge; self.now = now
+        }
+
+        private func locked<T>(_ body: () throws -> T) rethrows -> T {
+            lock.lock()
+            defer { lock.unlock() }
+            return try body()
+        }
+
+        func invalidate() { locked { state = .spent } }
+
+        private func check() throws {
+            guard Thread.isMainThread else { throw Failure.invalidContext }
+            guard now() < deadline, !Task.isCancelled else { throw Failure.expired }
+            try locked {
+                guard case .preparing = state else { throw Failure.spent }
+            }
+        }
+
+        /// Must execute synchronously inside a fresh native/Keychain read
+        /// session. A typed observation is historical unless the caller holds
+        /// and revalidates custody. Nothing is returned to the inspector.
+        func prepare(observation: EnrollmentTerminalObservationPolicy.VerifiedObservation,
+                     readPersistedPin: () throws -> Data, verifyOwner: () throws -> Void) throws {
+            try locked {
+                guard case .ready = state else { state = .spent; throw Failure.spent }
+                state = .preparing
+            }
+            do {
+                try check()
+                try verifyOwner()
+                guard observation.dispatchID == commitment.dispatchID,
+                      observation.commitID == commitment.commitID,
+                      observation.observationDigest == commitment.observationDigest else {
+                    throw Failure.changedCommitment
+                }
+                guard try readPersistedPin() == pin else { throw Failure.pinChanged }
+                let assertion = try terminalBytes(transcript: transcript, lease: leaseID, challenge: challenge,
+                    commitment: commitment)
+                let proof = Data(HMAC<SHA256>.authenticationCode(for: terminalMessage(assertion), using: key))
+                let bytes = try encode(TerminalWire(version: 1, assertion: assertion, proof: proof), limit: 8192)
+                try verifyOwner()
+                guard try readPersistedPin() == pin else { throw Failure.pinChanged }
+                try verifyOwner()
+                try check()
+                try locked {
+                    guard case .preparing = state else { throw Failure.spent }
+                    state = .prepared(bytes)
+                }
+            } catch {
+                invalidate()
+                throw error
+            }
+        }
+
+        /// Called only on successful owner completion, after the second
+        /// native/public/Keychain observation has been validated.
+        /// Bytes are still not a remote settlement or dispatch authorization.
+        func takePrepared() throws -> Data {
+            do {
+                guard Thread.isMainThread else { throw Failure.invalidContext }
+                guard now() < deadline, !Task.isCancelled else { throw Failure.expired }
+                return try locked {
+                    guard case .prepared(let bytes) = state else { state = .spent; throw Failure.spent }
+                    state = .spent
+                    return bytes
+                }
+            } catch {
+                invalidate()
+                throw error
+            }
+        }
+    }
+
     /// One-shot client verifier. Context and nonce are fixed before sending
     /// SAPC; deadline starts before the request. Server lifetime may shorten,
     /// never extend, the locally fixed deadline. This is NOT remote liveness.
@@ -256,6 +352,7 @@ enum EnrollmentContinuationGrantPolicy {
         private let now: @Sendable () -> ContinuousClock.Instant
         private var spent = false
         private var terminalGrant: VerifiedGrant?
+        private var transferred: TerminalPreparation?
 
         init(expected: MacEnrollmentAddressReceipt.Expected, generation: UUID,
             independentlyPinnedSigner: Data, authenticatedExporter: SymmetricKey,
@@ -279,10 +376,10 @@ enum EnrollmentContinuationGrantPolicy {
             deadline = start.advanced(by: .seconds(30))
         }
 
-        func abandon() { spent = true; terminalGrant = nil }
+        func abandon() { spent = true; terminalGrant = nil; transferred?.invalidate() }
 
         func verify(_ bytes: Data, readPersistedPin: () throws -> Data) throws -> VerifiedGrant {
-            guard !spent else { terminalGrant = nil; throw Failure.spent }
+            guard !spent else { terminalGrant = nil; transferred?.invalidate(); throw Failure.spent }
             spent = true
             try check(deadline)
             guard try readPersistedPin() == pin else { throw Failure.pinChanged }
@@ -313,6 +410,24 @@ enum EnrollmentContinuationGrantPolicy {
             return verified
         }
 
+        /// Consumes the grant authority before transferring a private
+        /// one-shot preparation to the native owner. It cannot coexist
+        /// with the direct terminal primitive or be reissued on failure.
+        func transferTerminalPreparation(expected: TerminalCommitment) throws -> TerminalPreparation {
+            guard let grant = terminalGrant else {
+                spent = true
+                transferred?.invalidate()
+                throw Failure.spent
+            }
+            terminalGrant = nil
+            try check(grant.deadline)
+            guard expected.valid else { throw Failure.invalidTerminal }
+            let preparation = TerminalPreparation(context: context, grant: grant, pin: pin,
+                key: terminalKey(key, transcript: grant.transcriptDigest), commitment: expected, now: now)
+            transferred = preparation
+            return preparation
+        }
+
         /// One shot after verified SACG, under the original deadline. The
         /// trusted local reader must freshly verify the exact durable terminal
         /// observation and native/public stores under retained custody.
@@ -323,6 +438,7 @@ enum EnrollmentContinuationGrantPolicy {
             verifyOwner: () throws -> Void) throws -> Data {
             guard let grant = terminalGrant else {
                 spent = true
+                transferred?.invalidate()
                 throw Failure.spent
             }
             terminalGrant = nil

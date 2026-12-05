@@ -369,6 +369,15 @@ enum SharedKeychain {
             readRecord: { try readDeviceOnlyEnrollmentPin(enrollmentPublicCommitAccount) })
     }
 
+    /// Read the current device-only signer and active identity inside the
+    /// terminal read-only custody callback. No migration or write.
+    static func readEnrollmentTerminalSigningPin(expected: MacEnrollmentAddressReceipt.Expected) throws -> Data {
+        guard Thread.isMainThread, SharedPreferenceWriteJournal.current.state == .clear else {
+            throw AgentConfigurationError.preferenceRecoveryRequired
+        }
+        return try activationEvidencePin(server: expected.serverPublicKey, client: expected.clientPublicKey)
+    }
+
     /// Historical terminal record validation. Synchronous callers already
     /// supply the native snapshot reader; asynchronous native owners should
     /// acquire the session before requesting a fresh OS inventory.

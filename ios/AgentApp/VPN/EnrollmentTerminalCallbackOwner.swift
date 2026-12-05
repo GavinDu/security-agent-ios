@@ -22,6 +22,63 @@ final class EnrollmentTerminalCallbackOwner {
         self.now = now
     }
 
+    /// The preparation carries the grant's immutable expected context,
+    /// lease and commitment coordinates. Keep proof bytes private until
+    /// the native read session has completed its post-inspection readback.
+    func runProof(preparation: EnrollmentContinuationGrantPolicy.TerminalPreparation,
+                  baselineDigest: String, readFence: @escaping () throws -> EnrollmentPhaseCoordinator.Scope,
+                  completed: @escaping (Result<Data, Error>) -> Void) {
+        let context = preparation.context
+        let commitment = preparation.commitment
+        let scope = EnrollmentPhaseCoordinator.Scope(expected: context.expected, generation: context.generation,
+            leaseID: preparation.leaseID, dispatchID: commitment.dispatchID, commitID: commitment.commitID,
+            baselineDigest: baselineDigest)
+        let verifyOwner = {
+            guard !baselineDigest.isEmpty, try readFence() == scope else {
+                throw AgentConfigurationError.preferenceRecoveryRequired
+            }
+        }
+        run(expected: context.expected, generation: context.generation,
+            baselineDigest: baselineDigest, dispatchID: commitment.dispatchID, commitID: commitment.commitID,
+            deadline: preparation.deadline, verifyOwner: verifyOwner, inspect: { observation in
+                try preparation.prepare(observation: observation, readPersistedPin: {
+                    try SharedKeychain.readEnrollmentTerminalSigningPin(expected: context.expected)
+                }, verifyOwner: verifyOwner)
+            }, completed: { result in
+                Self.completeProof(preparation: preparation, result: result, verifyOwner: verifyOwner, completed: completed)
+            })
+    }
+
+    /// Deterministic seam uses the same callback owner, deadline and
+    /// completion gate, without accessing real system preferences.
+    func runProof(preparation: EnrollmentContinuationGrantPolicy.TerminalPreparation,
+                  makeSession: () throws -> EnrollmentTerminalReadSession,
+                  readPersistedPin: @escaping () throws -> Data, verifyOwner: @escaping () throws -> Void,
+                  completed: @escaping (Result<Data, Error>) -> Void) {
+        run(deadline: preparation.deadline, makeSession: makeSession, inspect: { observation in
+            try preparation.prepare(observation: observation, readPersistedPin: readPersistedPin, verifyOwner: verifyOwner)
+        }, completed: { result in
+            Self.completeProof(preparation: preparation, result: result, verifyOwner: verifyOwner, completed: completed)
+        })
+    }
+
+    /// The owner success is a local readback result, not remote settlement.
+    /// Failure discards any prepared bytes, including a failed post-read.
+    static func completeProof(preparation: EnrollmentContinuationGrantPolicy.TerminalPreparation,
+                              result: Result<Void, Error>, verifyOwner: () throws -> Void,
+                              completed: (Result<Data, Error>) -> Void) {
+        do {
+            try result.get()
+            try verifyOwner()
+            let bytes = try preparation.takePrepared()
+            try verifyOwner()
+            completed(.success(bytes))
+        } catch {
+            preparation.invalidate()
+            completed(.failure(error))
+        }
+    }
+
     func run(expected: MacEnrollmentAddressReceipt.Expected, generation: UUID,
              baselineDigest: String, dispatchID: UUID, commitID: UUID,
              deadline: ContinuousClock.Instant, verifyOwner: @escaping () throws -> Void,

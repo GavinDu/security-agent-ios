@@ -343,6 +343,17 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         self.assertLess(inspect.index("try inspect(initial)"), inspect.index("try readObservation() == initial"))
         owner = (ROOT / "ios/AgentApp/VPN/EnrollmentTerminalCallbackOwner.swift").read_text()
         self.assertLess(owner.index("session = try makeSession()"), owner.index("io.loadAll"))
+        proof = owner.split("func runProof(", 1)[1].split("func run(expected:", 1)[0]
+        for token in ("preparation.context", "preparation.commitment", "deadline: preparation.deadline",
+                      "leaseID: preparation.leaseID", "try readFence() == scope",
+                      "try preparation.prepare(", "SharedKeychain.readEnrollmentTerminalSigningPin(",
+                      "try result.get()", "try preparation.takePrepared()", "preparation.invalidate()"):
+            self.assertIn(token, proof)
+        self.assertLess(proof.index("try result.get()"), proof.index("try preparation.takePrepared()"))
+        grant = (ROOT / "Shared/EnrollmentContinuationGrantPolicy.swift").read_text()
+        self.assertIn("private var transferred: TerminalPreparation?", grant)
+        transfer = grant.split("func transferTerminalPreparation(", 1)[1].split("func terminalAcknowledgment(", 1)[0]
+        self.assertLess(transfer.index("terminalGrant = nil"), transfer.index("TerminalPreparation(context:"))
         for token in ("NativeVPNManagerInventory.select", "io.status(manager) == .disconnected",
                       "now() < deadline", "try session.inspect", "stage == .waiting", "session = nil"):
             self.assertIn(token, owner)
