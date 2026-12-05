@@ -370,10 +370,14 @@ enum SharedKeychain {
     }
 
     /// Historical terminal record validation under both leases and clear
-    /// OS journal. No write, restart durability assertion or activation.
+    /// OS journal. Inspect typed historical evidence synchronously while
+    /// both leases are held, then revalidate. The callback must not dispatch
+    /// network/OS work or escape custody; copied evidence is historical only.
+    /// No write, restart durability assertion or activation.
     static func recoverEnrollmentTerminalObservation(expected: MacEnrollmentAddressReceipt.Expected,
         generation: UUID, baselineDigest: String, dispatchID: UUID, commitID: UUID,
-        verifyOwner: () throws -> Void, readNative: () throws -> NativePreferenceCommitSnapshot?) throws {
+        verifyOwner: () throws -> Void, readNative: () throws -> NativePreferenceCommitSnapshot?,
+        inspect: (EnrollmentTerminalObservationPolicy.VerifiedObservation) throws -> Void = { _ in }) throws {
         guard Thread.isMainThread else { throw AgentConfigurationError.preferenceRecoveryRequired }
         let lease = try acquireCredentialMutationLease()
         defer { withExtendedLifetime(lease) {} }
@@ -388,7 +392,8 @@ enum SharedKeychain {
                 throw AgentConfigurationError.preferenceRecoveryRequired
             }
         }
-        try EnrollmentTerminalObservationPolicy.recover(dispatchID: dispatchID, commitID: commitID,
+        func readObservation() throws -> EnrollmentTerminalObservationPolicy.VerifiedObservation {
+            try EnrollmentTerminalObservationPolicy.recover(dispatchID: dispatchID, commitID: commitID,
             verifyOwner: check, readCandidateCommit: {
                 try EnrollmentPublicCommitReservationPolicy.candidateCommitBytes(expected: expected,
                     dispatchID: dispatchID, commitID: commitID, verifyOwner: check, readEvidence: {
@@ -399,6 +404,9 @@ enum SharedKeychain {
                     readProfile: { SharedProfileStore.load() }, readNative: readNative,
                     readRecord: { try readDeviceOnlyEnrollmentPin(enrollmentPublicCommitAccount) })
             }, readRecord: { try readDeviceOnlyEnrollmentPin(enrollmentTerminalObservationAccount) })
+        }
+        try EnrollmentTerminalObservationPolicy.inspectUnderCustody(verifyOwner: check,
+            readObservation: readObservation, inspect: inspect)
     }
 
     /// Trusted future owner only. Reserve public commitment under both leases

@@ -98,6 +98,11 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
                 self.assertNotIn(token, body)
         self.assertIn("HistoricalReservation", recovery)
         self.assertNotIn("SecItemAdd(", recovery)
+        self.assertIn("EnrollmentTerminalObservationPolicy.VerifiedObservation", recovery)
+        self.assertIn("EnrollmentTerminalObservationPolicy.inspectUnderCustody(", recovery)
+        self.assertLess(recovery.index("acquireCredentialMutationLease()"),
+                        recovery.index("inspectUnderCustody("))
+        self.assertIn("withExtendedLifetime(lease)", recovery)
         gate = source.split("static func requireCredentialStartupClear", 1)[1].split("private static func pskStageExists", 1)[0]
         self.assertIn("rotationRecordExists(enrollmentActivationAccount)", gate)
         for path in (ROOT / "ios").rglob("*.swift"):
@@ -330,5 +335,10 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         self.assertIn("SHA256.hash(data: commit)", terminal)
         self.assertIn("guard result == .inserted", terminal)
         self.assertIn("try readCandidateCommit() == commit", terminal)
+        self.assertIn("fileprivate init(dispatchID:", terminal)
+        self.assertIn("SHA256.hash(data: exactRecord)", terminal)
+        inspect = terminal.split("static func inspectUnderCustody", 1)[1]
+        self.assertLess(inspect.index("let initial = try readObservation()"), inspect.index("try inspect(initial)"))
+        self.assertLess(inspect.index("try inspect(initial)"), inspect.index("try readObservation() == initial"))
         for path in (ROOT / "ios").rglob("*.swift"):
             self.assertNotIn("recoverEnrollmentTerminalObservation(", path.read_text())
