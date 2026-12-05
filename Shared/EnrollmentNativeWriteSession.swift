@@ -18,3 +18,11 @@ struct EnrollmentPublicCommitSession {
     /// the original leases. Observation only, not durable completion.
     let finish: (() throws -> NativePreferenceCommitSnapshot?) throws -> Void
 }
+
+/// One-shot read-only native inventory custody. Real factory retains the
+/// two credential leases until inspection or abandonment. The callback
+/// cannot confer current remote authorization or perform an OS write.
+struct EnrollmentTerminalReadSession {
+    let inspect: (() throws -> NativePreferenceCommitSnapshot?,
+                  (EnrollmentTerminalObservationPolicy.VerifiedObservation) throws -> Void) throws -> Void
+}

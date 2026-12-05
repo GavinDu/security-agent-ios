@@ -340,5 +340,14 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         inspect = terminal.split("static func inspectUnderCustody", 1)[1]
         self.assertLess(inspect.index("let initial = try readObservation()"), inspect.index("try inspect(initial)"))
         self.assertLess(inspect.index("try inspect(initial)"), inspect.index("try readObservation() == initial"))
+        owner = (ROOT / "ios/AgentApp/VPN/EnrollmentTerminalCallbackOwner.swift").read_text()
+        self.assertLess(owner.index("session = try makeSession()"), owner.index("io.loadAll"))
+        for token in ("NativeVPNManagerInventory.select", "io.status(manager) == .disconnected",
+                      "now() < deadline", "try session.inspect", "stage == .waiting", "session = nil"):
+            self.assertIn(token, owner)
+        for token in ("io.save(", "io.start(", "SecItemDelete(", "SharedProfileStore.save"):
+            self.assertNotIn(token, owner)
         for path in (ROOT / "ios").rglob("*.swift"):
             self.assertNotIn("recoverEnrollmentTerminalObservation(", path.read_text())
+            if path.name != "EnrollmentTerminalCallbackOwner.swift":
+                self.assertNotIn("makeEnrollmentTerminalReadSession(", path.read_text())
