@@ -83,4 +83,118 @@ final class EnrollmentBoundedConnectionTests: XCTestCase {
             catch EnrollmentBoundedConnection.Failure.invalidChunk {}
         }
     }
+
+    private func continuationRequest() -> Data {
+        Data("SAPC".utf8) + Data(repeating: 0, count: 157)
+    }
+
+    private final class ReadScript: @unchecked Sendable {
+        private let lock = NSLock()
+        private var chunks: [EnrollmentBoundedConnection.Chunk]
+        init(_ chunks: [EnrollmentBoundedConnection.Chunk]) { self.chunks = chunks }
+        func next(_ maximum: Int) -> EnrollmentBoundedConnection.Chunk {
+            lock.lock(); defer { lock.unlock() }
+            guard !chunks.isEmpty else {
+                XCTFail("unexpected read")
+                return .init(data: nil, eof: true)
+            }
+            let chunk = chunks.removeFirst()
+            XCTAssertLessThanOrEqual(chunk.data?.count ?? 0, maximum)
+            return chunk
+        }
+    }
+
+    func testContinuationFragmentedGrantAndExactHalfClose() async throws {
+        let script = ReadScript([
+            .init(data: Data("SA".utf8), eof: false),
+            .init(data: Data([0x43, 0x47, 0, 0, 0, 3]), eof: false),
+            .init(data: Data([1]), eof: false),
+            .init(data: Data([2, 3]), eof: false),
+            .init(data: nil, eof: true)
+        ])
+        let closed = expectation(description: "closed once")
+        closed.assertForOverFulfill = true
+        let sent = expectation(description: "terminal frame half-closed")
+        let connection = EnrollmentBoundedConnection(send: { bytes, done in
+            XCTAssertEqual(bytes.prefix(4), Data("SAPC".utf8))
+            done(.success(()))
+        }, read: { maximum, done in done(.success(script.next(maximum))) },
+            close: { closed.fulfill() }, finalSend: { bytes, done in
+                XCTAssertEqual(bytes, Data("SACA".utf8) + Data([0, 0, 0, 2, 4, 5]))
+                sent.fulfill()
+                done(.success(()))
+                done(.failure(CancellationError()))
+            })
+        let end = deadline()
+        let grant = try await connection.receiveContinuationGrant(continuationRequest(), deadline: end)
+        XCTAssertEqual(grant, Data([1, 2, 3]))
+        try await connection.transmitContinuationAcknowledgment(Data([4, 5]), deadline: end)
+        await fulfillment(of: [sent, closed], timeout: 2)
+        do {
+            try await connection.transmitContinuationAcknowledgment(Data([4, 5]), deadline: end)
+            XCTFail("replayed terminal acknowledgment")
+        } catch EnrollmentBoundedConnection.Failure.wrongPhase {}
+    }
+
+    func testContinuationMalformedHeaderOrPrematureEOFCloses() async throws {
+        let invalid: [EnrollmentBoundedConnection.Chunk] = [
+            .init(data: Data("SAPF".utf8) + Data([0, 0, 0, 1]), eof: false),
+            .init(data: Data("SACG".utf8) + Data([0, 0, 32, 1]), eof: false),
+            .init(data: Data("SACG".utf8) + Data([0, 0, 0, 0]), eof: false),
+            .init(data: Data("SACG".utf8) + Data([0, 0, 0, 1]), eof: true)
+        ]
+        for chunk in invalid {
+            let closed = expectation(description: "bad grant closed")
+            let connection = EnrollmentBoundedConnection(send: { _, done in done(.success(())) },
+                read: { _, done in done(.success(chunk)) }, close: { closed.fulfill() },
+                finalSend: { _, _ in XCTFail("ack after invalid grant") })
+            do {
+                _ = try await connection.receiveContinuationGrant(continuationRequest(), deadline: deadline())
+                XCTFail("invalid grant accepted")
+            } catch {}
+            await fulfillment(of: [closed], timeout: 2)
+        }
+    }
+
+    func testContinuationTrailingServerDataIsNotCompletion() async throws {
+        let script = ReadScript([
+            .init(data: Data("SACG".utf8) + Data([0, 0, 0, 1]), eof: false),
+            .init(data: Data([1]), eof: false),
+            .init(data: Data([9]), eof: true)
+        ])
+        let connection = EnrollmentBoundedConnection(send: { _, done in done(.success(())) },
+            read: { maximum, done in done(.success(script.next(maximum))) }, close: {},
+            finalSend: { _, done in done(.success(())) })
+        let end = deadline()
+        _ = try await connection.receiveContinuationGrant(continuationRequest(), deadline: end)
+        do {
+            try await connection.transmitContinuationAcknowledgment(Data([1]), deadline: end)
+            XCTFail("trailing data accepted")
+        } catch EnrollmentBoundedConnection.Failure.invalidFrame {}
+    }
+
+    func testContinuationCannotExtendOriginalDeadlineOrUseLegacySend() async throws {
+        let script = ReadScript([
+            .init(data: Data("SACG".utf8) + Data([0, 0, 0, 1]), eof: false),
+            .init(data: Data([1]), eof: false)
+        ])
+        let connection = EnrollmentBoundedConnection(send: { _, done in done(.success(())) },
+            read: { maximum, done in done(.success(script.next(maximum))) }, close: {},
+            finalSend: { _, _ in XCTFail("expired acknowledgment sent") })
+        let end = ContinuousClock().now.advanced(by: .seconds(1))
+        _ = try await connection.receiveContinuationGrant(continuationRequest(), deadline: end)
+        try await ContinuousClock().sleep(until: end)
+        do {
+            try await connection.transmitContinuationAcknowledgment(Data([1]), deadline: deadline())
+            XCTFail("deadline extended")
+        } catch EnrollmentBoundedConnection.Failure.timedOut {}
+
+        let legacy = EnrollmentBoundedConnection(send: { _, _ in XCTFail("SAPC sent over legacy API") },
+            read: { _, _ in XCTFail("legacy read") }, close: {})
+        do {
+            try await legacy.send(continuationRequest(), deadline: deadline())
+            XCTFail("legacy accepted SAPC")
+        } catch EnrollmentBoundedConnection.Failure.wrongPhase {}
+    }
+
 }

@@ -5,14 +5,18 @@ import Network
 /// does not authenticate a connection, choose an endpoint, or grant access.
 /// Its trusted caller must transfer exclusive ownership of the ready stream.
 actor EnrollmentBoundedConnection {
-    enum Failure: Error, Equatable { case closed, wrongPhase, timedOut, invalidChunk }
+    enum Failure: Error, Equatable { case closed, wrongPhase, timedOut, invalidChunk, invalidFrame }
     struct Chunk: Sendable {
         let data: Data?
         let eof: Bool
     }
-    private enum Phase { case initial, sending, reading, receiving, terminal }
+    private enum Phase {
+        case initial, sending, reading, receiving, continuationReceiving, continuationGrantReady, continuationFinishing, terminal
+    }
     private var phase = Phase.initial
     private var eof = false
+    private var continuationDeadline: ContinuousClock.Instant?
+    private let finalSendCallback: (@Sendable (Data, @escaping @Sendable (Result<Void, Error>) -> Void) -> Void)?
     private let sendCallback: @Sendable (Data, @escaping @Sendable (Result<Void, Error>) -> Void) -> Void
     private let readCallback: @Sendable (Int, @escaping @Sendable (Result<Chunk, Error>) -> Void) -> Void
     private nonisolated let closer: EnrollmentConnectionCloser
@@ -24,6 +28,13 @@ actor EnrollmentBoundedConnection {
             connection.send(content: bytes, completion: .contentProcessed { error in
                 if let error { done(.failure(error)) } else { done(.success(())) }
             })
+        }
+        self.finalSendCallback = { bytes, done in
+            // TCP write half-close: the original read side remains available.
+            connection.send(content: bytes, contentContext: .finalMessage, isComplete: true,
+                completion: .contentProcessed { error in
+                    if let error { done(.failure(error)) } else { done(.success(())) }
+                })
         }
         self.readCallback = { maximum, done in
             connection.receive(minimumIncompleteLength: 1, maximumLength: maximum) { bytes, _, complete, error in
@@ -38,8 +49,10 @@ actor EnrollmentBoundedConnection {
     /// must not initiate new I/O after close; close must cancel underlying I/O.
     init(send: @escaping @Sendable (Data, @escaping @Sendable (Result<Void, Error>) -> Void) -> Void,
          read: @escaping @Sendable (Int, @escaping @Sendable (Result<Chunk, Error>) -> Void) -> Void,
-         close: @escaping @Sendable () -> Void) {
+         close: @escaping @Sendable () -> Void,
+         finalSend: (@Sendable (Data, @escaping @Sendable (Result<Void, Error>) -> Void) -> Void)? = nil) {
         self.sendCallback = send
+        self.finalSendCallback = finalSend
         self.readCallback = read
         self.closer = EnrollmentConnectionCloser(close)
     }
@@ -47,7 +60,8 @@ actor EnrollmentBoundedConnection {
     nonisolated func close() { closer.close() }
 
     func send(_ bytes: Data, deadline: ContinuousClock.Instant) async throws {
-        guard phase == .initial, !closer.isClosed, bytes.count == 161 else {
+        guard phase == .initial, !closer.isClosed, bytes.count == 161,
+              bytes.prefix(4) != Data("SAPC".utf8) else {
             close(); throw Failure.wrongPhase
         }
         phase = .sending
@@ -87,6 +101,79 @@ actor EnrollmentBoundedConnection {
         } catch {
             phase = .terminal; close(); throw error
         }
+    }
+
+    /// One SAPC request and one bounded SACG payload on the original stream.
+    /// No EOF is permitted before terminal acknowledgment; bytes returned
+    /// here are untrusted until the independent grant verifier accepts them.
+    func receiveContinuationGrant(_ request: Data, deadline: ContinuousClock.Instant) async throws -> Data {
+        guard phase == .initial, !closer.isClosed, finalSendCallback != nil,
+              request.count == 161, request.prefix(4) == Data("SAPC".utf8) else {
+            close(); throw Failure.wrongPhase
+        }
+        phase = .continuationReceiving
+        continuationDeadline = deadline
+        do {
+            let callback = sendCallback
+            let _: Void = try await Self.bounded(deadline: deadline, closer: closer) { done in
+                callback(request, done)
+            }
+            let prefix = try await readContinuationExact(8, deadline: deadline)
+            guard prefix.prefix(4) == Data("SACG".utf8) else { throw Failure.invalidFrame }
+            let length = prefix.dropFirst(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+            guard (1...8192).contains(length) else { throw Failure.invalidFrame }
+            let payload = try await readContinuationExact(Int(length), deadline: deadline)
+            phase = .continuationGrantReady
+            return payload
+        } catch {
+            phase = .terminal; close(); throw error
+        }
+    }
+
+    /// Send one already authenticated SACA payload and half-close the write
+    /// side. Exact empty EOF from the owner is transport completion ONLY:
+    /// never proof of remote settlement, marker retirement or VPN activation.
+    /// This adapter never generates the cryptographic terminal proof.
+    func transmitContinuationAcknowledgment(_ payload: Data, deadline: ContinuousClock.Instant) async throws {
+        guard phase == .continuationGrantReady, !closer.isClosed,
+              let originalDeadline = continuationDeadline, let callback = finalSendCallback,
+              (1...8192).contains(payload.count) else {
+            close(); throw Failure.wrongPhase
+        }
+        phase = .continuationFinishing
+        let limit = min(deadline, originalDeadline)
+        var frame = Data("SACA".utf8)
+        let length = UInt32(payload.count)
+        for shift in stride(from: 24, through: 0, by: -8) {
+            frame.append(UInt8(truncatingIfNeeded: length >> shift))
+        }
+        frame.append(payload)
+        let exactFrame = frame
+        defer { phase = .terminal; close() }
+        let _: Void = try await Self.bounded(deadline: limit, closer: closer) { done in
+            callback(exactFrame, done)
+        }
+        let receive = readCallback
+        let chunk: Chunk = try await Self.bounded(deadline: limit, closer: closer) { done in
+            receive(1, done)
+        }
+        guard chunk.eof, chunk.data?.isEmpty ?? true else { throw Failure.invalidFrame }
+    }
+
+    private func readContinuationExact(_ count: Int, deadline: ContinuousClock.Instant) async throws -> Data {
+        var bytes = Data()
+        while bytes.count < count {
+            let maximum = count - bytes.count
+            let receive = readCallback
+            let chunk: Chunk = try await Self.bounded(deadline: deadline, closer: closer) { done in
+                receive(maximum, done)
+            }
+            guard !chunk.eof, let data = chunk.data, !data.isEmpty, data.count <= maximum else {
+                throw Failure.invalidChunk
+            }
+            bytes.append(data)
+        }
+        return bytes
     }
 
     private static func bounded<T: Sendable>(

@@ -20,6 +20,7 @@ CANDIDATES = (
     ("feature/enrollment-continuation-grant", 308),
     ("feature/enrollment-terminal-observation", 306),
     ("feature/rust-enrollment-continuation", 307),
+    ("feature/enrollment-duplex-client", 309),
     ("feature/enrollment-fresh-preparation", 304),
     ("feature/enrollment-phase-coordinator", 303),
     ("feature/enrollment-public-callback-owner", 302),
