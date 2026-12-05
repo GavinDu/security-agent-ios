@@ -224,7 +224,8 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         self.assertLess(writer.index("acquireCredentialMutationLease()"), writer.index("return EnrollmentPublicCommitSession"))
         self.assertLess(writer.index("attempted = true"), writer.index("try EnrollmentPublicCommitReservationPolicy.commit("))
         self.assertIn("if !published { handles = nil }", writer)
-        self.assertIn("EnrollmentPublicCommitReservationPolicy.recover(", writer)
+        self.assertIn("EnrollmentPublicCommitReservationPolicy.candidateCommitBytes(", writer)
+        self.assertIn("EnrollmentTerminalObservationPolicy.reserve(", writer)
         for token in ("SecItemDelete(", "SecItemUpdate(", "startVPNTunnel("):
             self.assertNotIn(token, writer)
         store = (ROOT / "Shared/AgentConfig.swift").read_text()
@@ -302,3 +303,32 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
         self.assertLess(policy.index("try reserveIntent()"), policy.index("try reserveBaseline()"))
         self.assertLess(policy.index("try reserveBaseline()"), policy.index("try reserveJournal()"))
         self.assertLess(policy.index("try reserveJournal()"), policy.index("try verifyPrepared()"))
+
+    def test_terminal_observation_is_insert_only_after_independent_native_reload(self):
+        source = (ROOT / "Shared/SecretStore.swift").read_text()
+        finish = source.split("}, finish: { readNative in", 1)[1].split("static func recoverEnrollmentPublicCommit", 1)[0]
+        for token in ("handles = nil", "withExtendedLifetime(activeHandles)",
+                      "EnrollmentTerminalObservationPolicy.reserve(", "EnrollmentPublicCommitReservationPolicy.candidateCommitBytes(",
+                      "readDeviceOnlyEnrollmentPin(enrollmentTerminalObservationAccount)", "SecItemAdd(",
+                      "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly", "kSecAttrSynchronizable as String] = false"):
+            self.assertIn(token, finish)
+        recovery = source.split("static func recoverEnrollmentTerminalObservation", 1)[1].split("static func reserveEnrollmentPublicCommit", 1)[0]
+        for token in ("acquireCredentialMutationLease()", "EnrollmentTerminalObservationPolicy.recover(",
+                      "EnrollmentPublicCommitReservationPolicy.candidateCommitBytes(", "SharedPreferenceWriteJournal.current.state == .clear"):
+            self.assertIn(token, recovery)
+        for body in (finish, recovery):
+            for token in ("SecItemDelete(", "SecItemUpdate(", "SharedProfileStore.save", "startVPNTunnel("):
+                self.assertNotIn(token, body)
+        self.assertNotIn("SecItemAdd(", recovery)
+        gate = source.split("static func requireCredentialStartupClear", 1)[1].split("private static func pskStageExists", 1)[0]
+        self.assertIn("rotationRecordExists(enrollmentTerminalObservationAccount)", gate)
+        policy = (ROOT / "Shared/EnrollmentNativeDispatchPolicy.swift").read_text()
+        candidate = policy.split("static func candidateCommitBytes", 1)[1].split("enum EnrollmentTerminalObservationPolicy", 1)[0]
+        self.assertIn("== .candidateBoth", candidate)
+        self.assertIn("try readRecord() == exact", candidate)
+        terminal = policy.split("enum EnrollmentTerminalObservationPolicy", 1)[1]
+        self.assertIn("SHA256.hash(data: commit)", terminal)
+        self.assertIn("guard result == .inserted", terminal)
+        self.assertIn("try readCandidateCommit() == commit", terminal)
+        for path in (ROOT / "ios").rglob("*.swift"):
+            self.assertNotIn("recoverEnrollmentTerminalObservation(", path.read_text())

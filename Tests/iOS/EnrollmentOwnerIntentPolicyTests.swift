@@ -555,6 +555,60 @@ final class EnrollmentOwnerIntentPolicyTests: XCTestCase {
         XCTAssertEqual(publicCommit, exactCommit)
         XCTAssertEqual(commitWrites, priorCommitWrites)
         XCTAssertEqual(profileWrites, 4)
+
+        typealias T = EnrollmentTerminalObservationPolicy
+        var terminal: Data?
+        var terminalWrites = 0
+        func candidateCommit() throws -> Data {
+            try C.candidateCommitBytes(expected: expected, dispatchID: dispatchID, commitID: commitID,
+                verifyOwner: verifyOwner, readEvidence: capturedEvidence, readJournal: { journal },
+                readDispatch: { dispatch }, readProfile: { shared }, readNative: { observed },
+                readRecord: { publicCommit })
+        }
+        func reserveTerminal(interrupt: Bool = false, drift: Bool = false) throws {
+            try T.reserve(dispatchID: dispatchID, commitID: commitID, verifyOwner: verifyOwner,
+                readCandidateCommit: candidateCommit, readRecord: { terminal }, insertIfAbsent: {
+                    terminal = $0; terminalWrites += 1
+                    if drift { shared = profile }
+                    if interrupt { throw Interrupted.write }
+                    return .inserted
+                })
+        }
+        func recoverTerminal(id: UUID? = nil) throws {
+            try T.recover(dispatchID: dispatchID, commitID: id ?? commitID, verifyOwner: verifyOwner,
+                readCandidateCommit: candidateCommit, readRecord: { terminal })
+        }
+        XCTAssertThrowsError(try recoverTerminal())
+        shared = profile
+        XCTAssertThrowsError(try reserveTerminal())
+        XCTAssertNil(terminal)
+        shared = candidate
+        ownerValid = false
+        XCTAssertThrowsError(try reserveTerminal())
+        XCTAssertNil(terminal)
+        ownerValid = true
+        XCTAssertThrowsError(try reserveTerminal(interrupt: true))
+        XCTAssertNotNil(terminal)
+        XCTAssertThrowsError(try reserveTerminal())
+        try recoverTerminal() // historical observation only, not fresh success
+        XCTAssertEqual(terminalWrites, 1)
+        terminal = nil // independent drift fixture
+        XCTAssertThrowsError(try reserveTerminal(drift: true))
+        XCTAssertThrowsError(try recoverTerminal())
+        shared = candidate
+        terminal = nil // independent successful fixture
+        try reserveTerminal()
+        try recoverTerminal()
+        XCTAssertThrowsError(try recoverTerminal(id: UUID()))
+        let exactTerminal = terminal
+        terminal = Data([0])
+        XCTAssertThrowsError(try recoverTerminal())
+        terminal = exactTerminal
+        publicCommit = Data([0])
+        XCTAssertThrowsError(try recoverTerminal())
+        publicCommit = exactCommit
+        XCTAssertEqual(terminalWrites, 3)
+        XCTAssertEqual(profileWrites, 4)
         var loads = 0
         let drift = try J.recover(verifyOwner: {}, readEvidence: capturedEvidence, readProfile: { shared },
             readNative: { loads += 1; return loads == 1 ? observed : native(2, digest) },
