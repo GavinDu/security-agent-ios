@@ -10,6 +10,7 @@ private enum SmokeFailure: Error { case ledger, assertion }
 private final class LedgerFixture: @unchecked Sendable {
     private let scope: UnsafeMutableRawPointer
     private let request: UUID
+    private let lock = NSLock()
 
     init(root: URL, request: UUID) throws {
         self.request = request
@@ -29,6 +30,7 @@ private final class LedgerFixture: @unchecked Sendable {
 
     func read(_ id: UUID) throws -> Data? {
         guard id == request else { throw SmokeFailure.ledger }
+        lock.lock(); defer { lock.unlock() }
         var output = [UInt8](repeating: 0, count: 2048)
         let count = output.withUnsafeMutableBufferPointer {
             sa_settlement_ledger_smoke_read(scope, $0.baseAddress, $0.count)
@@ -39,6 +41,7 @@ private final class LedgerFixture: @unchecked Sendable {
 
     func insert(_ id: UUID, _ record: Data) throws -> ImmutableIdentityInstaller.InsertResult {
         guard id == request else { throw SmokeFailure.ledger }
+        lock.lock(); defer { lock.unlock() }
         let result = record.withUnsafeBytes {
             sa_settlement_ledger_smoke_insert(scope, $0.bindMemory(to: UInt8.self).baseAddress, $0.count)
         }

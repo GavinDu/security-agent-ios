@@ -133,6 +133,7 @@ pub struct RequestSettlementLedger {
     ledger: SettlementLedger,
     request: Id,
     state: RequestState,
+    exact: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -141,7 +142,7 @@ enum RequestState { Initial, Absent, Existing, Inserted, Poisoned }
 impl RequestSettlementLedger {
     pub fn open(ledger: SettlementLedger, request: Id) -> Result<Self, LedgerError> {
         ledger.path(request)?;
-        Ok(Self { ledger, request, state: RequestState::Initial })
+        Ok(Self { ledger, request, state: RequestState::Initial, exact: None })
     }
 
     pub fn read(&mut self) -> Result<Option<Vec<u8>>, LedgerError> {
@@ -149,6 +150,9 @@ impl RequestSettlementLedger {
         let previous = self.state;
         self.state = RequestState::Poisoned;
         let value = self.ledger.read(self.request)?;
+        if self.exact.as_ref().is_some_and(|exact| value.as_ref() != Some(exact)) {
+            return Err(LedgerError::ChangedReadback);
+        }
         self.state = match (previous, value.is_some()) {
             (RequestState::Initial, false) | (RequestState::Absent, false) => RequestState::Absent,
             (RequestState::Initial, true) | (RequestState::Absent, true) |
@@ -156,6 +160,7 @@ impl RequestSettlementLedger {
             (RequestState::Inserted, true) => RequestState::Inserted,
             _ => return Err(LedgerError::ChangedReadback),
         };
+        self.exact = value.clone();
         Ok(value)
     }
 
@@ -171,6 +176,7 @@ impl RequestSettlementLedger {
         // same scope. The actual owner must quarantine on any error.
         self.state = RequestState::Poisoned;
         self.ledger.insert(self.request, record)?;
+        self.exact = Some(record.to_vec());
         self.state = RequestState::Inserted;
         Ok(())
     }
@@ -355,7 +361,9 @@ mod tests {
         assert_eq!(reopened.read(), Ok(Some(b"record".to_vec())));
         assert_eq!(reopened.insert(b"record"), Err(LedgerError::Occupied));
         assert_eq!(reopened.read(), Err(LedgerError::WrongPhase));
-        fs::remove_file(scope.ledger.path([1; 16]).unwrap()).unwrap(); // simulated external corruption
+        // Simulate out-of-contract external mutation, preserving the frame.
+        let path = scope.ledger.path([1; 16]).unwrap();
+        fs::write(&path, SettlementLedger::frame([1; 16], b"changed").unwrap()).unwrap();
         assert_eq!(scope.read(), Err(LedgerError::ChangedReadback));
         assert_eq!(scope.insert(b"record"), Err(LedgerError::WrongPhase));
     }
