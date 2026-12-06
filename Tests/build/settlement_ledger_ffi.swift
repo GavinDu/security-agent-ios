@@ -24,6 +24,7 @@ private final class LedgerFixture: @unchecked Sendable {
         }
         guard let result else { throw SmokeFailure.ledger }
         scope = result
+        print("ledger fixture opened")
     }
 
     deinit { sa_settlement_ledger_smoke_close(scope) }
@@ -35,7 +36,7 @@ private final class LedgerFixture: @unchecked Sendable {
         let count = output.withUnsafeMutableBufferPointer {
             sa_settlement_ledger_smoke_read(scope, $0.baseAddress, $0.count)
         }
-        guard count >= 0, count <= output.count else { throw SmokeFailure.ledger }
+        guard count >= 0, count <= output.count else { print("ledger read failed: \\(count)"); throw SmokeFailure.ledger }
         return count == 0 ? nil : Data(output.prefix(count))
     }
 
@@ -46,9 +47,9 @@ private final class LedgerFixture: @unchecked Sendable {
             sa_settlement_ledger_smoke_insert(scope, $0.bindMemory(to: UInt8.self).baseAddress, $0.count)
         }
         switch result {
-        case 1: return .inserted
-        case 0: return .alreadyExists
-        default: throw SmokeFailure.ledger
+        case 1: print("ledger insert succeeded: \\(record.count) bytes"); return .inserted
+        case 0: print("ledger occupied"); return .alreadyExists
+        default: print("ledger insert failed: \\(result), \\(record.count) bytes"); throw SmokeFailure.ledger
         }
     }
 }
