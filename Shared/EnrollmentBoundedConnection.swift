@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Network
 
 /// Owns exactly one already-authenticated, started stream. This adapter
@@ -16,6 +17,7 @@ actor EnrollmentBoundedConnection {
     private var phase = Phase.initial
     private var eof = false
     private var continuationDeadline: ContinuousClock.Instant?
+    private var continuationGrantDigest: Data?
     private let finalSendCallback: (@Sendable (Data, @escaping @Sendable (Result<Void, Error>) -> Void) -> Void)?
     private let sendCallback: @Sendable (Data, @escaping @Sendable (Result<Void, Error>) -> Void) -> Void
     private let readCallback: @Sendable (Int, @escaping @Sendable (Result<Chunk, Error>) -> Void) -> Void
@@ -123,6 +125,7 @@ actor EnrollmentBoundedConnection {
             let length = prefix.dropFirst(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
             guard (1...8192).contains(length) else { throw Failure.invalidFrame }
             let payload = try await readContinuationExact(Int(length), deadline: deadline)
+            continuationGrantDigest = Data(SHA256.hash(data: payload))
             phase = .continuationGrantReady
             return payload
         } catch {
@@ -158,6 +161,90 @@ actor EnrollmentBoundedConnection {
             receive(1, done)
         }
         guard chunk.eof, chunk.data?.isEmpty ?? true else { throw Failure.invalidFrame }
+    }
+
+    /// Compose transport with the pinned receipt verifier. The exact
+    /// received grant must equal the independently verified grant, and
+    /// the same acknowledgment bytes are used for send and verification.
+    /// The trusted owner must maintain actual local/remote custody, not
+    /// treat these callbacks as a fence. Result is historical evidence only.
+    func receiveVerifiedContinuationSettlement(_ acknowledgment: Data,
+        grant: EnrollmentContinuationGrantPolicy.VerifiedGrant,
+        expected: EnrollmentContinuationGrantPolicy.TerminalCommitment,
+        readPersistedPin: () throws -> Data, verifyOwner: () throws -> Void)
+        async throws -> EnrollmentContinuationGrantPolicy.VerifiedSettlement {
+        guard phase == .continuationGrantReady, !closer.isClosed,
+              continuationGrantDigest == grant.transcriptDigest else {
+            close(); throw Failure.wrongPhase
+        }
+        // No suspension before the one-shot transport transition.
+        do {
+            try Task.checkCancellation()
+            try verifyOwner()
+            guard try readPersistedPin() == grant.receipt.signingPublicKey else {
+                throw EnrollmentContinuationGrantPolicy.Failure.pinChanged
+            }
+            let bytes = try await receiveContinuationSettlement(acknowledgment, deadline: grant.deadline)
+            return try EnrollmentContinuationGrantPolicy.verifySettlement(bytes, grant: grant,
+                exactAcknowledgment: acknowledgment, expected: expected,
+                readPersistedPin: readPersistedPin, verifyOwner: verifyOwner)
+        } catch {
+            phase = .terminal; close(); throw error
+        }
+    }
+
+    /// Settlement-required path: one SACA half-close, exactly one bounded
+    /// SACS frame and exact EOF on the original stream. Empty EOF is failure.
+    /// Returned payload remains untrusted until pinned signature verification.
+    /// This never falls back to the legacy EOF-only transport completion.
+    func receiveContinuationSettlement(_ payload: Data, deadline: ContinuousClock.Instant) async throws -> Data {
+        guard phase == .continuationGrantReady, !closer.isClosed,
+              let originalDeadline = continuationDeadline, let callback = finalSendCallback,
+              (1...8192).contains(payload.count) else {
+            close(); throw Failure.wrongPhase
+        }
+        phase = .continuationFinishing
+        let limit = min(deadline, originalDeadline)
+        var frame = Data("SACA".utf8)
+        let length = UInt32(payload.count)
+        for shift in stride(from: 24, through: 0, by: -8) {
+            frame.append(UInt8(truncatingIfNeeded: length >> shift))
+        }
+        frame.append(payload)
+        let exactFrame = frame
+        defer { phase = .terminal; close() }
+        let _: Void = try await Self.bounded(deadline: limit, closer: closer) { done in
+            callback(exactFrame, done)
+        }
+        let prefix = try await readContinuationExact(8, deadline: limit)
+        guard prefix.prefix(4) == Data("SACS".utf8) else { throw Failure.invalidFrame }
+        let count = prefix.dropFirst(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        guard (1...8192).contains(count) else { throw Failure.invalidFrame }
+        // Network.framework can coalesce the last data and EOF. Accept
+        // that only at the exact end of the bounded settlement payload.
+        var bytes = Data()
+        var ended = false
+        while bytes.count < Int(count) {
+            let maximum = Int(count) - bytes.count
+            let receive = readCallback
+            let chunk: Chunk = try await Self.bounded(deadline: limit, closer: closer) { done in
+                receive(maximum, done)
+            }
+            guard let data = chunk.data, !data.isEmpty, data.count <= maximum else { throw Failure.invalidChunk }
+            bytes.append(data)
+            if chunk.eof {
+                guard bytes.count == Int(count) else { throw Failure.invalidChunk }
+                ended = true
+            }
+        }
+        if !ended {
+            let receive = readCallback
+            let chunk: Chunk = try await Self.bounded(deadline: limit, closer: closer) { done in
+                receive(1, done)
+            }
+            guard chunk.eof, chunk.data?.isEmpty ?? true else { throw Failure.invalidFrame }
+        }
+        return bytes
     }
 
     private func readContinuationExact(_ count: Int, deadline: ContinuousClock.Instant) async throws -> Data {

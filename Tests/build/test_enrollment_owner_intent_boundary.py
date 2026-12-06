@@ -350,6 +350,12 @@ class EnrollmentOwnerIntentBoundaryTests(unittest.TestCase):
                       "try result.get()", "try preparation.takePrepared()", "preparation.invalidate()"):
             self.assertIn(token, proof)
         self.assertLess(proof.index("try result.get()"), proof.index("try preparation.takePrepared()"))
+        transport = (ROOT / "Shared/EnrollmentBoundedConnection.swift").read_text()
+        settlement = transport.split("func receiveVerifiedContinuationSettlement(", 1)[1].split("private func readContinuationExact(", 1)[0]
+        for token in ("continuationGrantDigest == grant.transcriptDigest", "receiveContinuationSettlement(acknowledgment, deadline: grant.deadline)",
+                      "exactAcknowledgment: acknowledgment", "verifySettlement(", 'Data("SACS".utf8)', "close()"):
+            self.assertIn(token, settlement)
+        self.assertNotIn("transmitContinuationAcknowledgment(", settlement)
         grant = (ROOT / "Shared/EnrollmentContinuationGrantPolicy.swift").read_text()
         self.assertIn("private var transferred: TerminalPreparation?", grant)
         transfer = grant.split("func transferTerminalPreparation(", 1)[1].split("func terminalAcknowledgment(", 1)[0]

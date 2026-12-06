@@ -216,13 +216,27 @@ pub(crate) fn read_continuation_request(mut stream: UnixStream, deadline: Instan
 pub(crate) fn write_continuation_grant(stream: &mut UnixStream, payload: &[u8], expires: Instant)
     -> Result<(), WriteError>
 {
+    write_continuation_frame(stream, b"SACG", payload, expires)
+}
+
+/// Final signed settlement frame. The exclusive gate still owns the
+/// original stream; write failure is ambiguous and must quarantine.
+pub(crate) fn write_continuation_settlement(stream: &mut UnixStream, payload: &[u8], expires: Instant)
+    -> Result<(), WriteError>
+{
+    write_continuation_frame(stream, b"SACS", payload, expires)
+}
+
+fn write_continuation_frame(stream: &mut UnixStream, magic: &[u8; 4], payload: &[u8], expires: Instant)
+    -> Result<(), WriteError>
+{
     if payload.is_empty() || payload.len() > MAX_FRESHNESS_RESPONSE {
         return Err(WriteError::InvalidLength);
     }
     let deadline = expires.min(Instant::now().checked_add(MAX_BUDGET).ok_or(WriteError::Deadline)?);
     stream.set_nonblocking(true).map_err(|_| WriteError::Io)?;
     let length = (payload.len() as u32).to_be_bytes();
-    for mut part in [b"SACG".as_slice(), length.as_slice(), payload] {
+    for mut part in [magic.as_slice(), length.as_slice(), payload] {
         while !part.is_empty() {
             let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
                 .ok_or(WriteError::Deadline)?;
