@@ -495,6 +495,15 @@ jobs:
             Tests/build/owner_freshness_ffi.swift Tests/build/mac_enrollment_freshness_issuer_smoke.swift \
             "$RUNNER_TEMP/peer-owner-ffi/debug/libsecurity_agent_peer_owner_policy.a"
           "$RUNNER_TEMP/owner-freshness-ffi-tests"
+      - name: Execute linked Swift settlement and Rust filesystem ledger smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_TARGET_DIR="$RUNNER_TEMP/peer-owner-ffi" cargo +1.90.0 build --locked --offline --features ffi-smoke --manifest-path macos/PeerOwnerPolicy/Cargo.toml
+          swiftc -swift-version 5 -import-objc-header Tests/build/settlement_ledger_ffi.h -o "$RUNNER_TEMP/settlement-ledger-ffi-tests" \
+            Shared/*.swift Tests/build/settlement_ledger_ffi.swift \
+            "$RUNNER_TEMP/peer-owner-ffi/debug/libsecurity_agent_peer_owner_policy.a"
+          "$RUNNER_TEMP/settlement-ledger-ffi-tests"
       - name: Execute confidential PSK envelope and staging smoke
         shell: bash
         run: |
