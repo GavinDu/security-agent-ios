@@ -58,15 +58,14 @@ private final class LedgerFixture: @unchecked Sendable {
 struct SettlementLedgerSmoke {
     static func main() async throws {
         let fm = FileManager.default
-        // Resolve the completed directory, not a not-yet-created child URL:
-        // the Rust ledger deliberately rejects non-canonical paths and any
-        // directory whose effective permissions are not exactly 0700.
-        // Match the Rust fixture: canonicalize the temporary parent before
-        // creating the child, then pass the exact canonical child path.
+        // Resolve symlinks after creating the child. On macOS, the temporary
+        // directory commonly traverses /var -> /private/var; string
+        // standardization alone does not resolve that filesystem alias.
+        // The Rust ledger intentionally rejects non-canonical paths.
         let tempRoot = fm.temporaryDirectory.resolvingSymlinksInPath().standardizedFileURL
-        let requestedRoot = tempRoot.appendingPathComponent("settlement-\(UUID())").standardizedFileURL
+        let requestedRoot = tempRoot.appendingPathComponent("settlement-\\(UUID())").standardizedFileURL
         try fm.createDirectory(at: requestedRoot, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        let root = requestedRoot.standardizedFileURL
+        let root = requestedRoot.resolvingSymlinksInPath().standardizedFileURL
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
         let rootAttributes = try fm.attributesOfItem(atPath: root.path)
         guard (rootAttributes[.posixPermissions] as? NSNumber)?.intValue == 0o700 else {
