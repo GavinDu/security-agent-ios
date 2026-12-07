@@ -200,9 +200,19 @@ mod smoke {
         }
         std::panic::catch_unwind(|| {
             let path = unsafe { std::slice::from_raw_parts(root, length) };
-            let id: Id = unsafe { std::slice::from_raw_parts(request, request_len) }.try_into().ok()?;
-            let ledger = SettlementLedger::open(Path::new(std::ffi::OsStr::from_bytes(path))).ok()?;
-            let scope = RequestSettlementLedger::open(ledger, id).ok()?;
+            let id: Id = match unsafe { std::slice::from_raw_parts(request, request_len) }.try_into() {
+                Ok(value) => value,
+                Err(_) => { eprintln!("settlement smoke open: invalid request id"); return None; }
+            };
+            let root = Path::new(std::ffi::OsStr::from_bytes(path));
+            let ledger = match SettlementLedger::open(root) {
+                Ok(value) => value,
+                Err(error) => { eprintln!("settlement smoke open: directory rejected: {error:?}"); return None; }
+            };
+            let scope = match RequestSettlementLedger::open(ledger, id) {
+                Ok(value) => value,
+                Err(error) => { eprintln!("settlement smoke open: request rejected: {error:?}"); return None; }
+            };
             Some(Box::into_raw(Box::new(scope)))
         }).ok().flatten().unwrap_or(std::ptr::null_mut())
     }
