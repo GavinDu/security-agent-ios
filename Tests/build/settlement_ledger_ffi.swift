@@ -1,5 +1,20 @@
 import Foundation
 import CryptoKit
+#if canImport(Darwin)
+import Darwin
+#endif
+
+private func canonicalFixtureURL(_ url: URL) throws -> URL {
+#if canImport(Darwin)
+    guard let resolved = url.path.withCString({ Darwin.realpath($0, nil) }) else {
+        throw SmokeFailure.ledger
+    }
+    defer { Darwin.free(UnsafeMutableRawPointer(resolved)) }
+    return URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
+#else
+    return url.resolvingSymlinksInPath().standardizedFileURL
+#endif
+}
 
 private typealias Policy = EnrollmentContinuationGrantPolicy
 private enum SmokeFailure: Error { case ledger, assertion }
@@ -65,7 +80,10 @@ struct SettlementLedgerSmoke {
         let tempRoot = fm.temporaryDirectory.resolvingSymlinksInPath().standardizedFileURL
         let requestedRoot = tempRoot.appendingPathComponent("settlement-\\(UUID())").standardizedFileURL
         try fm.createDirectory(at: requestedRoot, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        let root = requestedRoot.resolvingSymlinksInPath().standardizedFileURL
+        // Foundation's resolvingSymlinksInPath can retain macOS's /var
+        // alias for an existing child. POSIX realpath provides the same
+        // canonicalization used by Rust std::fs::canonicalize.
+        let root = try canonicalFixtureURL(requestedRoot)
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
         let rootAttributes = try fm.attributesOfItem(atPath: root.path)
         guard (rootAttributes[.posixPermissions] as? NSNumber)?.intValue == 0o700 else {
