@@ -205,6 +205,12 @@ mod smoke {
                 Err(_) => { eprintln!("settlement smoke open: invalid request id"); return None; }
             };
             let root = Path::new(std::ffi::OsStr::from_bytes(path));
+            let metadata = fs::symlink_metadata(root);
+            let canonical = fs::canonicalize(root);
+            let mode = metadata.as_ref().ok().map(|value| value.permissions().mode() & 0o7777);
+            eprintln!("settlement smoke path check: absolute={} directory={} mode={:?} canonical_match={}",
+                root.is_absolute(), metadata.as_ref().map(|value| value.is_dir()).unwrap_or(false),
+                mode, canonical.as_ref().map(|value| value == root).unwrap_or(false));
             let ledger = match SettlementLedger::open(root) {
                 Ok(value) => value,
                 Err(error) => { eprintln!("settlement smoke open: directory rejected: {error:?}"); return None; }
