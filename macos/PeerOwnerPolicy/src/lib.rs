@@ -17,6 +17,9 @@ pub mod gate;
 pub mod freshness;
 
 #[cfg(unix)]
+pub mod process_fence;
+
+#[cfg(unix)]
 pub mod callback;
 
 #[cfg(unix)]
