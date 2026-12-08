@@ -5,15 +5,14 @@
 //! capture and retain the returned guard through dispatch, terminal readback,
 //! durable settlement and response. The directory must be provisioned by the
 //! daemon administrator; this module never creates or repairs that directory.
-//! Lock acquisition is blocking: invoke it only on a bounded owner worker,
-//! never on Swift MainActor or a request/UI thread.
+//! Lock acquisition uses nonblocking retries with a monotonic deadline of at
+//! most 30 seconds. Invoke it only on a bounded owner worker, never on Swift
+//! MainActor or a request/UI thread.
 
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io,
-    os::unix::{
-        fs::{MetadataExt, OpenOptionsExt},
-    },
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
