@@ -9,12 +9,14 @@
 //! never on Swift MainActor or a request/UI thread.
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io,
     os::unix::{
         fs::{MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
 use std::ffi::c_int;
 
@@ -45,6 +47,8 @@ pub enum FenceError {
     InvalidDirectory,
     UnsafeAncestor,
     InvalidLockFile,
+    InvalidTimeout,
+    TimedOut,
 }
 
 impl From<io::Error> for FenceError {
@@ -67,7 +71,9 @@ impl ProcessFence {
     /// writable ancestors (except a root-owned sticky temporary ancestor used
     /// only by tests), symlink/non-regular/multiply-linked lock files, and
     /// unexpected lock ownership or permissions.
-    pub fn acquire(directory: &Path, expected_uid: u32) -> Result<Self, FenceError> {
+    pub fn acquire(directory: &Path, expected_uid: u32, timeout: Duration) -> Result<Self, FenceError> {
+        if timeout.is_zero() || timeout > Duration::from_secs(30) { return Err(FenceError::InvalidTimeout); }
+        let deadline = Instant::now().checked_add(timeout).ok_or(FenceError::InvalidTimeout)?;
         if !directory.is_absolute() { return Err(FenceError::InvalidDirectory); }
         let canonical = fs::canonicalize(directory).map_err(|_| FenceError::InvalidDirectory)?;
         if canonical != directory { return Err(FenceError::InvalidDirectory); }
@@ -95,8 +101,19 @@ impl ProcessFence {
         options.read(true).write(true).create(true).mode(LOCK_MODE)
             .custom_flags(O_CLOEXEC | O_NOFOLLOW);
         let file = options.open(&lock_path)?;
-        // Lock the opened inode, not a pathname-level approximation.
-        file.lock()?;
+        // Lock the opened inode, not a pathname-level approximation. Use
+        // LOCK_NB under a monotonic deadline; never block indefinitely.
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::Error(error)) => return Err(FenceError::Io(error)),
+                Err(TryLockError::WouldBlock) => {
+                    let now = Instant::now();
+                    if now >= deadline { return Err(FenceError::TimedOut); }
+                    thread::sleep(Duration::from_millis(5).min(deadline.duration_since(now)));
+                }
+            }
+        }
         let opened = file.metadata()?;
         let after = fs::symlink_metadata(&lock_path)?;
         if !opened.file_type().is_file()
@@ -166,7 +183,7 @@ mod tests {
     #[test]
     fn fixed_lock_serializes_independent_file_handles_until_guard_drop() {
         let fixture = Fixture::new();
-        let first = ProcessFence::acquire(&fixture.0, Fixture::uid()).unwrap();
+        let first = ProcessFence::acquire(&fixture.0, Fixture::uid(), Duration::from_secs(2)).unwrap();
         let path = fixture.0.clone();
         let (tx, rx) = mpsc::channel();
         let worker = thread::spawn(move || {
@@ -183,12 +200,12 @@ mod tests {
     #[test]
     fn refuses_wrong_owner_mode_and_symlink_lock() {
         let fixture = Fixture::new();
-        assert!(matches!(ProcessFence::acquire(&fixture.0, Fixture::uid().wrapping_add(1)),
+        assert!(matches!(ProcessFence::acquire(&fixture.0, Fixture::uid().wrapping_add(1), Duration::from_secs(2)),
             Err(FenceError::InvalidDirectory)));
         let lock = fixture.0.join(LOCK_NAME);
         #[cfg(unix)]
         std::os::unix::fs::symlink(fixture.0.join("missing-target"), &lock).unwrap();
-        assert!(matches!(ProcessFence::acquire(&fixture.0, Fixture::uid()),
+        assert!(matches!(ProcessFence::acquire(&fixture.0, Fixture::uid(), Duration::from_secs(2)),
             Err(FenceError::InvalidLockFile)));
     }
 
@@ -197,7 +214,7 @@ mod tests {
         let fixture = Fixture::new();
         let alias = fixture.0.with_extension("alias");
         std::os::unix::fs::symlink(&fixture.0, &alias).unwrap();
-        assert!(matches!(ProcessFence::acquire(&alias, Fixture::uid()),
+        assert!(matches!(ProcessFence::acquire(&alias, Fixture::uid(), Duration::from_secs(2)),
             Err(FenceError::InvalidDirectory)));
         fs::remove_file(&alias).unwrap();
         use std::os::unix::fs::PermissionsExt;
