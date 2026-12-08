@@ -173,8 +173,8 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(DIRECTORY_MODE)).unwrap();
             Self(path)
         }
-        fn uid() -> u32 {
-            fs::metadata(std::env::temp_dir()).unwrap().uid()
+        fn uid(path: &Path) -> u32 {
+            fs::metadata(path).unwrap().uid()
         }
     }
     impl Drop for Fixture {
@@ -184,7 +184,7 @@ mod tests {
     #[test]
     fn fixed_lock_serializes_independent_file_handles_until_guard_drop() {
         let fixture = Fixture::new();
-        let first = ProcessFence::acquire(&fixture.0, Fixture::uid(), Duration::from_secs(2)).unwrap();
+        let first = ProcessFence::acquire(&fixture.0, Fixture::uid(&fixture.0), Duration::from_secs(2)).unwrap();
         let path = fixture.0.clone();
         let (tx, rx) = mpsc::channel();
         let worker = thread::spawn(move || {
