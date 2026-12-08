@@ -13,12 +13,14 @@ use std::{
     io,
     os::unix::{
         fs::{MetadataExt, OpenOptionsExt},
-        raw::c_int,
     },
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
+use std::ffi::c_int;
 
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(1);
 
 const LOCK_NAME: &str = "peer-owner-v1.lock";
