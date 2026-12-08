@@ -186,9 +186,10 @@ mod tests {
         let fixture = Fixture::new();
         let first = ProcessFence::acquire(&fixture.0, Fixture::uid(&fixture.0), Duration::from_secs(2)).unwrap();
         let path = fixture.0.clone();
+        let expected_uid = Fixture::uid(&fixture.0);
         let (tx, rx) = mpsc::channel();
         let worker = thread::spawn(move || {
-            let guard = ProcessFence::acquire(&path, Fixture::uid(), Duration::from_secs(2)).unwrap();
+            let guard = ProcessFence::acquire(&path, expected_uid, Duration::from_secs(2)).unwrap();
             tx.send(()).unwrap();
             drop(guard);
         });
