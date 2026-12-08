@@ -165,7 +165,8 @@ mod tests {
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!("sa-peer-fence-{}-{}", std::process::id(), NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)));
+            let root = fs::canonicalize(std::env::temp_dir()).unwrap();
+            let path = root.join(format!("sa-peer-fence-{}-{}", std::process::id(), NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)));
             let _ = fs::remove_dir_all(&path);
             fs::create_dir(&path).unwrap();
             use std::os::unix::fs::PermissionsExt;
