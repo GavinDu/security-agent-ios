@@ -16,7 +16,10 @@ use std::{
         raw::c_int,
     },
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
+
+static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(1);
 
 const LOCK_NAME: &str = "peer-owner-v1.lock";
 const DIRECTORY_MODE: u32 = 0o700;
@@ -75,7 +78,7 @@ impl ProcessFence {
         {
             return Err(FenceError::InvalidDirectory);
         }
-        Self::validate_ancestors(&canonical, expected_uid)?;
+        Self::validate_ancestors(&canonical)?;
 
         let lock_path = canonical.join(LOCK_NAME);
         let before = match fs::symlink_metadata(&lock_path) {
@@ -109,7 +112,7 @@ impl ProcessFence {
         Ok(Self { _file: file })
     }
 
-    fn validate_ancestors(directory: &Path, expected_uid: u32) -> Result<(), FenceError> {
+    fn validate_ancestors(directory: &Path) -> Result<(), FenceError> {
         let mut current: PathBuf = directory.to_path_buf();
         while let Some(parent) = current.parent() {
             if parent == current { break; }
@@ -123,14 +126,14 @@ impl ProcessFence {
             // replace entries owned by another UID. All other ancestors must
             // be non-writable by group/other.
             let safe_sticky = metadata.uid() == 0 && mode & STICKY != 0;
-            if mode & GROUP_OR_OTHER_WRITE != 0 && !safe_sticky {
+            if (metadata.uid() != 0 && metadata.uid() != fs::metadata(directory).map_err(|_| FenceError::InvalidDirectory)?.uid())
+                || (mode & GROUP_OR_OTHER_WRITE != 0 && !safe_sticky) {
                 return Err(FenceError::UnsafeAncestor);
             }
             // The dedicated directory itself was checked for exact owner/mode.
             if parent == Path::new("/") { break; }
             current = parent.to_path_buf();
         }
-        let _ = expected_uid; // ownership is enforced on the dedicated directory and lock inode.
         Ok(())
     }
 }
@@ -143,7 +146,7 @@ mod tests {
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!("sa-peer-fence-{}", std::process::id()));
+            let path = std::env::temp_dir().join(format!("sa-peer-fence-{}-{}", std::process::id(), NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)));
             let _ = fs::remove_dir_all(&path);
             fs::create_dir(&path).unwrap();
             use std::os::unix::fs::PermissionsExt;
