@@ -210,6 +210,20 @@ mod tests {
     }
 
     #[test]
+    fn refuses_zero_or_unbounded_wait_and_times_out_on_held_lock() {
+        let fixture = Fixture::new();
+        assert!(matches!(ProcessFence::acquire(&fixture.0, Fixture::uid(), Duration::ZERO),
+            Err(FenceError::InvalidTimeout)));
+        assert!(matches!(ProcessFence::acquire(&fixture.0, Fixture::uid(), Duration::from_secs(31)),
+            Err(FenceError::InvalidTimeout)));
+        let first = ProcessFence::acquire(&fixture.0, Fixture::uid(), Duration::from_secs(2)).unwrap();
+        assert!(matches!(ProcessFence::acquire(&fixture.0, Fixture::uid(), Duration::from_millis(40)),
+            Err(FenceError::TimedOut)));
+        drop(first);
+        assert!(ProcessFence::acquire(&fixture.0, Fixture::uid(), Duration::from_secs(2)).is_ok());
+    }
+
+    #[test]
     fn refuses_noncanonical_directory_and_non_private_directory_mode() {
         let fixture = Fixture::new();
         let alias = fixture.0.with_extension("alias");
