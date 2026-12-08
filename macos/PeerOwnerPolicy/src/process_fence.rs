@@ -195,9 +195,11 @@ mod tests {
     #[test]
     fn refuses_noncanonical_directory_and_non_private_directory_mode() {
         let fixture = Fixture::new();
-        let alias = fixture.0.join(".");
+        let alias = fixture.0.with_extension("alias");
+        std::os::unix::fs::symlink(&fixture.0, &alias).unwrap();
         assert!(matches!(ProcessFence::acquire(&alias, Fixture::uid()),
             Err(FenceError::InvalidDirectory)));
+        fs::remove_file(&alias).unwrap();
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&fixture.0, fs::Permissions::from_mode(0o750)).unwrap();
         assert!(matches!(ProcessFence::acquire(&fixture.0, Fixture::uid()),
