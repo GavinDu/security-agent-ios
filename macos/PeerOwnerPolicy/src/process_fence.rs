@@ -151,11 +151,7 @@ mod tests {
             Self(path)
         }
         fn uid() -> u32 {
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            unsafe {
-                unsafe extern "C" { fn geteuid() -> u32; }
-                geteuid()
-            }
+            fs::metadata(std::env::temp_dir()).unwrap().uid()
         }
     }
     impl Drop for Fixture {
