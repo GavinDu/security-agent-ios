@@ -202,27 +202,27 @@ mod tests {
     #[test]
     fn refuses_wrong_owner_mode_and_symlink_lock() {
         let fixture = Fixture::new();
-        assert!(matches!(ProcessFence::acquire(&fixture.0, Fixture::uid().wrapping_add(1), Duration::from_secs(2)),
+        assert!(matches!(ProcessFence::acquire(&fixture.0, Fixture::uid(&fixture.0).wrapping_add(1), Duration::from_secs(2)),
             Err(FenceError::InvalidDirectory)));
         let lock = fixture.0.join(LOCK_NAME);
         #[cfg(unix)]
         std::os::unix::fs::symlink(fixture.0.join("missing-target"), &lock).unwrap();
-        assert!(matches!(ProcessFence::acquire(&fixture.0, Fixture::uid(), Duration::from_secs(2)),
+        assert!(matches!(ProcessFence::acquire(&fixture.0, Fixture::uid(&fixture.0), Duration::from_secs(2)),
             Err(FenceError::InvalidLockFile)));
     }
 
     #[test]
     fn refuses_zero_or_unbounded_wait_and_times_out_on_held_lock() {
         let fixture = Fixture::new();
-        assert!(matches!(ProcessFence::acquire(&fixture.0, Fixture::uid(), Duration::ZERO),
+        assert!(matches!(ProcessFence::acquire(&fixture.0, Fixture::uid(&fixture.0), Duration::ZERO),
             Err(FenceError::InvalidTimeout)));
-        assert!(matches!(ProcessFence::acquire(&fixture.0, Fixture::uid(), Duration::from_secs(31)),
+        assert!(matches!(ProcessFence::acquire(&fixture.0, Fixture::uid(&fixture.0), Duration::from_secs(31)),
             Err(FenceError::InvalidTimeout)));
-        let first = ProcessFence::acquire(&fixture.0, Fixture::uid(), Duration::from_secs(2)).unwrap();
-        assert!(matches!(ProcessFence::acquire(&fixture.0, Fixture::uid(), Duration::from_millis(40)),
+        let first = ProcessFence::acquire(&fixture.0, Fixture::uid(&fixture.0), Duration::from_secs(2)).unwrap();
+        assert!(matches!(ProcessFence::acquire(&fixture.0, Fixture::uid(&fixture.0), Duration::from_millis(40)),
             Err(FenceError::TimedOut)));
         drop(first);
-        assert!(ProcessFence::acquire(&fixture.0, Fixture::uid(), Duration::from_secs(2)).is_ok());
+        assert!(ProcessFence::acquire(&fixture.0, Fixture::uid(&fixture.0), Duration::from_secs(2)).is_ok());
     }
 
     #[test]
@@ -230,12 +230,12 @@ mod tests {
         let fixture = Fixture::new();
         let alias = fixture.0.with_extension("alias");
         std::os::unix::fs::symlink(&fixture.0, &alias).unwrap();
-        assert!(matches!(ProcessFence::acquire(&alias, Fixture::uid(), Duration::from_secs(2)),
+        assert!(matches!(ProcessFence::acquire(&alias, Fixture::uid(&fixture.0), Duration::from_secs(2)),
             Err(FenceError::InvalidDirectory)));
         fs::remove_file(&alias).unwrap();
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&fixture.0, fs::Permissions::from_mode(0o750)).unwrap();
-        assert!(matches!(ProcessFence::acquire(&fixture.0, Fixture::uid(), Duration::from_secs(2)),
+        assert!(matches!(ProcessFence::acquire(&fixture.0, Fixture::uid(&fixture.0), Duration::from_secs(2)),
             Err(FenceError::InvalidDirectory)));
     }
 }
