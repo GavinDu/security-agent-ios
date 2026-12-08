@@ -70,7 +70,7 @@ impl ProcessFence {
     /// Rejects noncanonical/symlink directories, wrong owner or mode,
     /// writable ancestors (except a root-owned sticky temporary ancestor used
     /// only by tests), symlink/non-regular/multiply-linked lock files, and
-    /// unexpected lock ownership or permissions.
+    /// unexpected lock ownership or permissions. Waits at most 30 seconds.
     pub fn acquire(directory: &Path, expected_uid: u32, timeout: Duration) -> Result<Self, FenceError> {
         if timeout.is_zero() || timeout > Duration::from_secs(30) { return Err(FenceError::InvalidTimeout); }
         let deadline = Instant::now().checked_add(timeout).ok_or(FenceError::InvalidTimeout)?;
@@ -187,7 +187,7 @@ mod tests {
         let path = fixture.0.clone();
         let (tx, rx) = mpsc::channel();
         let worker = thread::spawn(move || {
-            let guard = ProcessFence::acquire(&path, Fixture::uid()).unwrap();
+            let guard = ProcessFence::acquire(&path, Fixture::uid(), Duration::from_secs(2)).unwrap();
             tx.send(()).unwrap();
             drop(guard);
         });
@@ -219,7 +219,7 @@ mod tests {
         fs::remove_file(&alias).unwrap();
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&fixture.0, fs::Permissions::from_mode(0o750)).unwrap();
-        assert!(matches!(ProcessFence::acquire(&fixture.0, Fixture::uid()),
+        assert!(matches!(ProcessFence::acquire(&fixture.0, Fixture::uid(), Duration::from_secs(2)),
             Err(FenceError::InvalidDirectory)));
     }
 }
