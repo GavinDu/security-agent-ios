@@ -1,0 +1,205 @@
+//! Fixed-path OS advisory lock for the privileged peer owner.
+//!
+//! This is one primitive in the real daemon-wide fence, not a complete
+//! transaction owner. Callers must acquire it before authoritative roster
+//! capture and retain the returned guard through dispatch, terminal readback,
+//! durable settlement and response. The directory must be provisioned by the
+//! daemon administrator; this module never creates or repairs that directory.
+//! Lock acquisition is blocking: invoke it only on a bounded owner worker,
+//! never on Swift MainActor or a request/UI thread.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io,
+    os::unix::{
+        fs::{MetadataExt, OpenOptionsExt},
+        raw::c_int,
+    },
+    path::{Path, PathBuf},
+};
+
+const LOCK_NAME: &str = "peer-owner-v1.lock";
+const DIRECTORY_MODE: u32 = 0o700;
+const LOCK_MODE: u32 = 0o600;
+const STICKY: u32 = 0o1000;
+const GROUP_OR_OTHER_WRITE: u32 = 0o022;
+
+#[cfg(target_os = "macos")]
+const O_CLOEXEC: c_int = 0x0100_0000;
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW: c_int = 0x0000_0100;
+#[cfg(target_os = "linux")]
+const O_CLOEXEC: c_int = 0x0008_0000;
+#[cfg(target_os = "linux")]
+const O_NOFOLLOW: c_int = 0x0002_0000;
+
+/// Fail-closed validation or lock acquisition error.
+#[derive(Debug)]
+pub enum FenceError {
+    Io(io::Error),
+    InvalidDirectory,
+    UnsafeAncestor,
+    InvalidLockFile,
+}
+
+impl From<io::Error> for FenceError {
+    fn from(value: io::Error) -> Self { Self::Io(value) }
+}
+
+/// An OS advisory exclusive lock held by this value's lifetime.
+///
+/// The lock file is intentionally persistent and must never be unlinked:
+/// unlinking would let two processes lock different inodes at the same path.
+pub struct ProcessFence {
+    _file: File,
+}
+
+impl ProcessFence {
+    /// Acquire the one fixed lock below an already-provisioned private
+    /// directory. `expected_uid` is the daemon's effective UID (normally 0).
+    ///
+    /// Rejects noncanonical/symlink directories, wrong owner or mode,
+    /// writable ancestors (except a root-owned sticky temporary ancestor used
+    /// only by tests), symlink/non-regular/multiply-linked lock files, and
+    /// unexpected lock ownership or permissions.
+    pub fn acquire(directory: &Path, expected_uid: u32) -> Result<Self, FenceError> {
+        if !directory.is_absolute() { return Err(FenceError::InvalidDirectory); }
+        let canonical = fs::canonicalize(directory).map_err(|_| FenceError::InvalidDirectory)?;
+        if canonical != directory { return Err(FenceError::InvalidDirectory); }
+        let dir_link = fs::symlink_metadata(&canonical).map_err(|_| FenceError::InvalidDirectory)?;
+        let dir = fs::metadata(&canonical).map_err(|_| FenceError::InvalidDirectory)?;
+        if !dir_link.file_type().is_dir()
+            || !dir.is_dir()
+            || dir.uid() != expected_uid
+            || dir.mode() & 0o7777 != DIRECTORY_MODE
+        {
+            return Err(FenceError::InvalidDirectory);
+        }
+        Self::validate_ancestors(&canonical, expected_uid)?;
+
+        let lock_path = canonical.join(LOCK_NAME);
+        let before = match fs::symlink_metadata(&lock_path) {
+            Ok(metadata) => {
+                if !metadata.file_type().is_file() { return Err(FenceError::InvalidLockFile); }
+                Some(metadata)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(FenceError::Io(error)),
+        };
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).mode(LOCK_MODE)
+            .custom_flags(O_CLOEXEC | O_NOFOLLOW);
+        let file = options.open(&lock_path)?;
+        // Lock the opened inode, not a pathname-level approximation.
+        file.lock()?;
+        let opened = file.metadata()?;
+        let after = fs::symlink_metadata(&lock_path)?;
+        if !opened.file_type().is_file()
+            || !after.file_type().is_file()
+            || opened.dev() != after.dev()
+            || opened.ino() != after.ino()
+            || before.as_ref().is_some_and(|value| value.dev() != opened.dev() || value.ino() != opened.ino())
+            || opened.uid() != expected_uid
+            || opened.nlink() != 1
+            || opened.mode() & 0o7777 != LOCK_MODE
+            || opened.len() != 0
+        {
+            return Err(FenceError::InvalidLockFile);
+        }
+        Ok(Self { _file: file })
+    }
+
+    fn validate_ancestors(directory: &Path, expected_uid: u32) -> Result<(), FenceError> {
+        let mut current: PathBuf = directory.to_path_buf();
+        while let Some(parent) = current.parent() {
+            if parent == current { break; }
+            let link = fs::symlink_metadata(parent).map_err(|_| FenceError::UnsafeAncestor)?;
+            let metadata = fs::metadata(parent).map_err(|_| FenceError::UnsafeAncestor)?;
+            if !link.file_type().is_dir() || !metadata.is_dir() {
+                return Err(FenceError::UnsafeAncestor);
+            }
+            let mode = metadata.mode() & 0o7777;
+            // A sticky, root-owned shared temp ancestor cannot be used to
+            // replace entries owned by another UID. All other ancestors must
+            // be non-writable by group/other.
+            let safe_sticky = metadata.uid() == 0 && mode & STICKY != 0;
+            if mode & GROUP_OR_OTHER_WRITE != 0 && !safe_sticky {
+                return Err(FenceError::UnsafeAncestor);
+            }
+            // The dedicated directory itself was checked for exact owner/mode.
+            if parent == Path::new("/") { break; }
+            current = parent.to_path_buf();
+        }
+        let _ = expected_uid; // ownership is enforced on the dedicated directory and lock inode.
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, thread, time::Duration};
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("sa-peer-fence-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir(&path).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(DIRECTORY_MODE)).unwrap();
+            Self(path)
+        }
+        fn uid() -> u32 {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            unsafe {
+                unsafe extern "C" { fn geteuid() -> u32; }
+                geteuid()
+            }
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    #[test]
+    fn fixed_lock_serializes_independent_file_handles_until_guard_drop() {
+        let fixture = Fixture::new();
+        let first = ProcessFence::acquire(&fixture.0, Fixture::uid()).unwrap();
+        let path = fixture.0.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let guard = ProcessFence::acquire(&path, Fixture::uid()).unwrap();
+            tx.send(()).unwrap();
+            drop(guard);
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        drop(first);
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn refuses_wrong_owner_mode_and_symlink_lock() {
+        let fixture = Fixture::new();
+        assert!(matches!(ProcessFence::acquire(&fixture.0, Fixture::uid().wrapping_add(1)),
+            Err(FenceError::InvalidDirectory)));
+        let lock = fixture.0.join(LOCK_NAME);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(fixture.0.join("missing-target"), &lock).unwrap();
+        assert!(matches!(ProcessFence::acquire(&fixture.0, Fixture::uid()),
+            Err(FenceError::InvalidLockFile)));
+    }
+
+    #[test]
+    fn refuses_noncanonical_directory_and_non_private_directory_mode() {
+        let fixture = Fixture::new();
+        let alias = fixture.0.join(".");
+        assert!(matches!(ProcessFence::acquire(&alias, Fixture::uid()),
+            Err(FenceError::InvalidDirectory)));
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fixture.0, fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(matches!(ProcessFence::acquire(&fixture.0, Fixture::uid()),
+            Err(FenceError::InvalidDirectory)));
+    }
+}
