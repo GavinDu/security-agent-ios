@@ -20,7 +20,7 @@ pub const MAX_SETTLEMENT_RECORD: usize = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LedgerError {
-    InvalidDirectory, InvalidRecord, Occupied, Io, ChangedReadback,
+    InvalidDirectory, InvalidRecord, Occupied, Io, ChangedReadback, WrongPhase,
 }
 
 /// Does not provision, chmod, follow a final symlink, or delete any entry.
@@ -121,6 +121,143 @@ impl SettlementLedger {
         drop(file);
         if self.read(request)?.as_deref() != Some(record) { return Err(LedgerError::ChangedReadback); }
         Ok(())
+    }
+}
+
+/// Request-bound storage adapter for a single authenticated settlement.
+/// The trusted worker must hold the real external fence for this entire
+/// scope. Only a successful absence observation permits one insert attempt.
+/// Any uncertain read/write permanently poisons this instance. A new scope
+/// is recovery-only if an entry exists; it cannot overwrite or reissue.
+pub struct RequestSettlementLedger {
+    ledger: SettlementLedger,
+    request: Id,
+    state: RequestState,
+    exact: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestState { Initial, Absent, Existing, Inserted, Poisoned }
+
+impl RequestSettlementLedger {
+    pub fn open(ledger: SettlementLedger, request: Id) -> Result<Self, LedgerError> {
+        ledger.path(request)?;
+        Ok(Self { ledger, request, state: RequestState::Initial, exact: None })
+    }
+
+    pub fn read(&mut self) -> Result<Option<Vec<u8>>, LedgerError> {
+        if self.state == RequestState::Poisoned { return Err(LedgerError::WrongPhase); }
+        let previous = self.state;
+        self.state = RequestState::Poisoned;
+        let value = self.ledger.read(self.request)?;
+        if self.exact.as_ref().is_some_and(|exact| value.as_ref() != Some(exact)) {
+            return Err(LedgerError::ChangedReadback);
+        }
+        self.state = match (previous, value.is_some()) {
+            (RequestState::Initial, false) | (RequestState::Absent, false) => RequestState::Absent,
+            (RequestState::Initial, true) | (RequestState::Absent, true) |
+                (RequestState::Existing, true) => RequestState::Existing,
+            (RequestState::Inserted, true) => RequestState::Inserted,
+            _ => return Err(LedgerError::ChangedReadback),
+        };
+        self.exact = value.clone();
+        Ok(value)
+    }
+
+    pub fn insert(&mut self, record: &[u8]) -> Result<(), LedgerError> {
+        if self.state != RequestState::Absent {
+            let error = if self.state == RequestState::Existing || self.state == RequestState::Inserted {
+                LedgerError::Occupied
+            } else { LedgerError::WrongPhase };
+            self.state = RequestState::Poisoned;
+            return Err(error);
+        }
+        // Consume before any I/O; uncertain completion cannot reopen the
+        // same scope. The actual owner must quarantine on any error.
+        self.state = RequestState::Poisoned;
+        self.ledger.insert(self.request, record)?;
+        self.exact = Some(record.to_vec());
+        self.state = RequestState::Inserted;
+        Ok(())
+    }
+}
+
+// Fixture-only native bridge. The production crate exposes no raw pointer
+// enrollment or ledger API. Only trusted CI code may call these functions.
+// The Swift fixture owns the scope, serializes calls and destroys it after
+// its awaited actor method returns; no pointer may escape or be retained.
+#[cfg(all(target_os = "macos", feature = "ffi-smoke"))]
+#[allow(unsafe_code)]
+mod smoke {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[no_mangle]
+    pub unsafe extern "C" fn sa_settlement_ledger_smoke_open(root: *const u8, length: usize,
+        request: *const u8, request_len: usize) -> *mut RequestSettlementLedger {
+        if root.is_null() || request.is_null() || length == 0 || length > 4096 || request_len != 16 {
+            return std::ptr::null_mut();
+        }
+        std::panic::catch_unwind(|| {
+            let path = unsafe { std::slice::from_raw_parts(root, length) };
+            let id: Id = match unsafe { std::slice::from_raw_parts(request, request_len) }.try_into() {
+                Ok(value) => value,
+                Err(_) => { eprintln!("settlement smoke open: invalid request id"); return None; }
+            };
+            let root = Path::new(std::ffi::OsStr::from_bytes(path));
+            let metadata = fs::symlink_metadata(root);
+            let canonical = fs::canonicalize(root);
+            let mode = metadata.as_ref().ok().map(|value| value.permissions().mode() & 0o7777);
+            eprintln!("settlement smoke path check: absolute={} directory={} mode={:?} canonical_match={}",
+                root.is_absolute(), metadata.as_ref().map(|value| value.is_dir()).unwrap_or(false),
+                mode, canonical.as_ref().map(|value| value == root).unwrap_or(false));
+            let ledger = match SettlementLedger::open(root) {
+                Ok(value) => value,
+                Err(error) => { eprintln!("settlement smoke open: directory rejected: {error:?}"); return None; }
+            };
+            let scope = match RequestSettlementLedger::open(ledger, id) {
+                Ok(value) => value,
+                Err(error) => { eprintln!("settlement smoke open: request rejected: {error:?}"); return None; }
+            };
+            Some(Box::into_raw(Box::new(scope)))
+        }).ok().flatten().unwrap_or(std::ptr::null_mut())
+    }
+
+    // 0 = absent, positive = exact record bytes, -1 = error/uncertain.
+    #[no_mangle]
+    pub unsafe extern "C" fn sa_settlement_ledger_smoke_read(scope: *mut RequestSettlementLedger,
+        output: *mut u8, capacity: usize) -> isize {
+        if scope.is_null() || output.is_null() || capacity != MAX_SETTLEMENT_RECORD { return -1; }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match unsafe { &mut *scope }.read() {
+                Ok(None) => 0,
+                Ok(Some(bytes)) if bytes.len() <= capacity => {
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
+                    bytes.len() as isize
+                }
+                _ => -1,
+            }
+        })).unwrap_or(-1)
+    }
+
+    // 1 = inserted, 0 = occupied, -1 = error/uncertain; no retries.
+    #[no_mangle]
+    pub unsafe extern "C" fn sa_settlement_ledger_smoke_insert(scope: *mut RequestSettlementLedger,
+        record: *const u8, length: usize) -> i32 {
+        if scope.is_null() || record.is_null() || length == 0 || length > MAX_SETTLEMENT_RECORD { return -1; }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let bytes = unsafe { std::slice::from_raw_parts(record, length) };
+            match unsafe { &mut *scope }.insert(bytes) {
+                Ok(()) => 1,
+                Err(LedgerError::Occupied) => 0,
+                Err(_) => -1,
+            }
+        })).unwrap_or(-1)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn sa_settlement_ledger_smoke_close(scope: *mut RequestSettlementLedger) {
+        if !scope.is_null() { drop(unsafe { Box::from_raw(scope) }); }
     }
 }
 
@@ -225,4 +362,38 @@ mod tests {
         let ledger = SettlementLedger::open(&f.0).unwrap();
         assert_eq!(ledger.read([8; 16]), Ok(Some(vec![winners[0].0])));
     }
+
+    #[test]
+    fn request_scope_consumes_attempt_and_rejects_missing_readback() {
+        let f = Fixture::new();
+        let mut premature = RequestSettlementLedger::open(SettlementLedger::open(&f.0).unwrap(), [1; 16]).unwrap();
+        assert_eq!(premature.insert(b"record"), Err(LedgerError::WrongPhase));
+        assert_eq!(premature.read(), Err(LedgerError::WrongPhase));
+        let mut scope = RequestSettlementLedger::open(SettlementLedger::open(&f.0).unwrap(), [1; 16]).unwrap();
+        assert_eq!(scope.read(), Ok(None));
+        scope.insert(b"record").unwrap();
+        assert_eq!(scope.read(), Ok(Some(b"record".to_vec())));
+        let mut reopened = RequestSettlementLedger::open(SettlementLedger::open(&f.0).unwrap(), [1; 16]).unwrap();
+        assert_eq!(reopened.read(), Ok(Some(b"record".to_vec())));
+        assert_eq!(reopened.insert(b"record"), Err(LedgerError::Occupied));
+        assert_eq!(reopened.read(), Err(LedgerError::WrongPhase));
+        // Simulate out-of-contract external mutation, preserving the frame.
+        let path = scope.ledger.path([1; 16]).unwrap();
+        fs::write(&path, SettlementLedger::frame([1; 16], b"changed").unwrap()).unwrap();
+        assert_eq!(scope.read(), Err(LedgerError::ChangedReadback));
+        assert_eq!(scope.insert(b"record"), Err(LedgerError::WrongPhase));
+    }
+
+    #[test]
+    fn request_scope_poisoned_on_uncertain_or_conflicting_insert() {
+        let f = Fixture::new();
+        let mut scope = RequestSettlementLedger::open(SettlementLedger::open(&f.0).unwrap(), [2; 16]).unwrap();
+        assert_eq!(scope.read(), Ok(None));
+        let ledger = SettlementLedger::open(&f.0).unwrap();
+        ledger.insert([2; 16], b"other owner").unwrap();
+        assert_eq!(scope.insert(b"record"), Err(LedgerError::Occupied));
+        assert_eq!(scope.read(), Err(LedgerError::WrongPhase));
+        assert_eq!(ledger.read([2; 16]), Ok(Some(b"other owner".to_vec())));
+    }
+
 }
