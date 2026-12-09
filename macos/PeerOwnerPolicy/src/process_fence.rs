@@ -184,6 +184,7 @@ mod tests {
     /// flushed after acquiring the OS lock so the parent never races startup.
     #[test]
     fn child_holds_fence_until_exit() {
+        use std::io::Write;
         let Ok(directory) = std::env::var("SA_PEER_FENCE_CHILD_DIRECTORY") else { return; };
         let expected_uid: u32 = std::env::var("SA_PEER_FENCE_CHILD_UID")
             .expect("child uid").parse().expect("valid child uid");
