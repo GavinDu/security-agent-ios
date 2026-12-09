@@ -88,11 +88,11 @@ private struct ScannerPreview: UIViewRepresentable {
         func metadataOutput(_ output: AVCaptureMetadataOutput,
                             didOutput metadataObjects: [AVMetadataObject],
                             from connection: AVCaptureConnection) {
-            let codes = metadataObjects
+            let qrObjects = metadataObjects
                 .compactMap { $0 as? AVMetadataMachineReadableCodeObject }
-                .compactMap(\.stringValue)
-            guard !hasScanned,
-                  let code = MacPairingQRInputPolicy.singleCameraPayload(from: codes) else { return }
+            guard !hasScanned, qrObjects.count == 1,
+                  let payload = qrObjects[0].stringValue,
+                  let code = MacPairingQRInputPolicy.singleCameraPayload(from: [payload]) else { return }
             hasScanned = true
             onScan(code)
             stop()
