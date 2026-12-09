@@ -50,6 +50,20 @@ final class PairingTests: XCTestCase {
         XCTAssertEqual(decoded.routeMode, .split)
     }
 
+    func testCameraFrameRequiresExactlyOneBoundedMacQrPayload() throws {
+        let encoded = try PairingQRCode(
+            kind: .mac, publicKey: validKey, endpoint: "home.example.org:51820"
+        ).encodedText()
+        XCTAssertEqual(MacPairingQRInputPolicy.singleCameraPayload(from: [encoded]), encoded)
+        XCTAssertNil(MacPairingQRInputPolicy.singleCameraPayload(from: []))
+        XCTAssertNil(MacPairingQRInputPolicy.singleCameraPayload(from: [encoded, encoded]))
+        XCTAssertNil(MacPairingQRInputPolicy.singleCameraPayload(from: [encoded, "other"]))
+        XCTAssertNil(MacPairingQRInputPolicy.singleCameraPayload(from: [""]))
+        XCTAssertNil(MacPairingQRInputPolicy.singleCameraPayload(
+            from: [String(repeating: "x", count: MacPairingQRInputPolicy.maxPayloadBytes + 1)]
+        ))
+    }
+
     func testRejectsPhoneQRCodeForMacPairing() throws {
         let payload = try PairingQRCode(kind: .iphone, publicKey: validKey).encodedText()
         XCTAssertThrowsError(try PairingQRCode.decodeMac(payload))

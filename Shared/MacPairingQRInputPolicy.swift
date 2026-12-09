@@ -25,6 +25,18 @@ enum MacPairingQRInputPolicy {
         let endpoint: String
     }
 
+    /// A camera callback may contain several QR objects in the same frame.
+    /// Never select the first one: ambiguity must require the user to rescan
+    /// with exactly one visible code. The payload remains untrusted and is
+    /// still passed through the full schema/key/endpoint decoder below.
+    static func singleCameraPayload(from codes: [String]) -> String? {
+        guard codes.count == 1, let payload = codes.first,
+              !payload.isEmpty, payload.utf8.count <= maxPayloadBytes else {
+            return nil
+        }
+        return payload
+    }
+
     static func decode(_ text: String) throws -> ValidatedFields {
         // Measure UTF-8 bytes BEFORE allocating Data or invoking any JSON
         // parser; iOS QRScanner supplies an untrusted String.
