@@ -180,6 +180,63 @@ mod tests {
         fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
     }
 
+    /// Executed only by the parent test's child process. The marker is
+    /// flushed after acquiring the OS lock so the parent never races startup.
+    #[test]
+    fn child_holds_fence_until_exit() {
+        let Ok(directory) = std::env::var("SA_PEER_FENCE_CHILD_DIRECTORY") else { return; };
+        let expected_uid: u32 = std::env::var("SA_PEER_FENCE_CHILD_UID")
+            .expect("child uid").parse().expect("valid child uid");
+        let _guard = ProcessFence::acquire(Path::new(&directory), expected_uid,
+            Duration::from_secs(2)).expect("child acquires process fence");
+        println!("SA_PEER_FENCE_HELD");
+        std::io::stdout().flush().unwrap();
+        thread::sleep(Duration::from_millis(400));
+    }
+
+    #[test]
+    fn independent_process_holds_lock_until_exit_without_replacing_inode() {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+
+        let fixture = Fixture::new();
+        let lock_path = fixture.0.join(LOCK_NAME);
+        let expected_uid = Fixture::uid(&fixture.0);
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "process_fence::tests::child_holds_fence_until_exit", "--nocapture"])
+            .env("SA_PEER_FENCE_CHILD_DIRECTORY", &fixture.0)
+            .env("SA_PEER_FENCE_CHILD_UID", expected_uid.to_string())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn independent lock owner");
+        let stdout = child.stdout.take().expect("child stdout");
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut line = String::new();
+        let mut acquired = false;
+        loop {
+            line.clear();
+            let count = reader.read_line(&mut line).expect("read child marker");
+            assert_ne!(count, 0, "child exited before acquiring process fence");
+            if line.contains("SA_PEER_FENCE_HELD") {
+                acquired = true;
+                break;
+            }
+        }
+        assert!(acquired);
+        let held_inode = fs::metadata(&lock_path).expect("persistent lock file").ino();
+        assert!(matches!(
+            ProcessFence::acquire(&fixture.0, expected_uid, Duration::from_millis(60)),
+            Err(FenceError::TimedOut)
+        ), "a second OS process must not enter while the child holds the lock");
+        let status = child.wait().expect("wait for child lock owner");
+        assert!(status.success(), "child lock owner failed: {status}");
+        let _parent_guard = ProcessFence::acquire(&fixture.0, expected_uid,
+            Duration::from_secs(2)).expect("lock released when child exits");
+        assert_eq!(fs::metadata(&lock_path).unwrap().ino(), held_inode,
+            "lock inode must remain stable across owner exit/reacquisition");
+    }
+
     #[test]
     fn fixed_lock_serializes_independent_file_handles_until_guard_drop() {
         let fixture = Fixture::new();
