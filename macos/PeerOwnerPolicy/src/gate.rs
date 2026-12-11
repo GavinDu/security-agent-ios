@@ -988,10 +988,12 @@ mod tests {
             request(), server, std::time::Instant::now() + Duration::from_secs(5));
         let mut gate = OwnerGate::new([2; 16]).unwrap();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = gate.with_process_fence(&directory, uid, Duration::from_secs(1), |gate| {
-                let _ = gate.acquire_authorized(authorized, before()).unwrap();
-                panic!("simulated owner interruption after acquisition");
-            });
+            let _ = gate.with_fenced_mutation(
+                &directory, uid, Duration::from_secs(1), authorized,
+                || Ok::<_, ()>(before()),
+                |_gate, _lease, _plan, _reply| -> Result<(), GateError> {
+                    panic!("simulated owner interruption after acquisition");
+                });
         }));
         assert!(result.is_err());
         assert!(matches!(gate.state, State::Quarantined));
