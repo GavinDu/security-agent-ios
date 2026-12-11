@@ -881,7 +881,7 @@ impl OwnerGate {
     /// A failed/canceled lease must not silently become available after prepare.
     /// The trusted adapter must mark begin_prepare BEFORE any journal write.
     /// Release during preparing or any unsettled phase quarantines.
-    fn release(&mut self, lease: Lease) -> Result<(), GateError> {
+    pub(crate) fn release(&mut self, lease: Lease) -> Result<(), GateError> {
         let active = self.active(lease)?;
         if !matches!(active.phase, Phase::Acquired | Phase::Settled) {
             self.state = State::Quarantined;
