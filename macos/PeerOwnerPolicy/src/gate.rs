@@ -988,7 +988,7 @@ mod tests {
                     ProcessFence::acquire(&directory, uid, Duration::from_millis(40)),
                     Err(FenceError::TimedOut)
                 ));
-                Ok(plan)
+                Ok::<Plan, GateError>(plan)
             }).unwrap();
 
         let next_owner = ProcessFence::acquire(&directory, uid, Duration::from_secs(1))
@@ -1019,7 +1019,7 @@ mod tests {
                     transaction: [4; 16], inventory: plan.after().clone(),
                 })?;
                 // Deliberately omit durable settlement readback.
-                Ok(())
+                Ok::<(), GateError>(())
             });
         assert!(matches!(result, Err(FencedMutationError::Gate(GateError::Quarantined))));
         assert!(matches!(gate.state, State::Quarantined));
