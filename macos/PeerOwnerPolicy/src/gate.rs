@@ -15,10 +15,11 @@ pub enum GateError {
 /// Failure at one of the trusted boundaries of a fenced mutation entry.
 #[cfg(unix)]
 #[derive(Debug)]
-pub enum FencedMutationError<E> {
+pub enum FencedMutationError<C, O> {
     Fence(crate::process_fence::FenceError),
-    Capture(E),
+    Capture(C),
     Gate(GateError),
+    Operation(O),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -405,20 +406,34 @@ impl OwnerGate {
     /// for the entire caller-supplied transaction. If the operation returns
     /// before exact settlement/release, the OwnerGate retains the lock.
     #[cfg(unix)]
-    pub fn with_fenced_mutation<T, E>(
+    pub fn with_fenced_mutation<T, C, O>(
         &mut self,
         directory: &std::path::Path,
         expected_uid: u32,
         timeout: std::time::Duration,
         authorized: crate::local_auth::AuthorizedRequest,
-        capture: impl FnOnce() -> Result<PublicRoster, E>,
-        operation: impl FnOnce(&mut Self, Lease, Plan, std::os::unix::net::UnixStream) -> Result<T, GateError>,
-    ) -> Result<T, FencedMutationError<E>> {
+        capture: impl FnOnce() -> Result<PublicRoster, C>,
+        operation: impl FnOnce(&mut Self, Lease, Plan, &mut std::os::unix::net::UnixStream) -> Result<T, O>,
+    ) -> Result<T, FencedMutationError<C, O>> {
         match self.with_process_fence(directory, expected_uid, timeout, |gate| {
             let before = capture().map_err(FencedMutationError::Capture)?;
-            let (lease, plan, stream) = gate.acquire_authorized(authorized, before)
+            let (lease, plan, mut stream) = gate.acquire_authorized(authorized, before)
                 .map_err(FencedMutationError::Gate)?;
-            operation(gate, lease, plan, stream).map_err(FencedMutationError::Gate)
+            match operation(gate, lease, plan, &mut stream) {
+                Ok(value) => {
+                    // The response callback has completed while the OS fence
+                    // is still held. Only now may a settled/acquired lease
+                    // release; any unfinished phase quarantines in release().
+                    gate.release(lease).map_err(FencedMutationError::Gate)?;
+                    Ok(value)
+                }
+                Err(error) => {
+                    // Any callback error is ambiguous unless it explicitly
+                    // completed successfully. Never permit a retry in-place.
+                    let _ = gate.quarantine(lease);
+                    Err(FencedMutationError::Operation(error))
+                }
+            }
         }) {
             Ok(result) => result,
             Err(error) => Err(FencedMutationError::Fence(error)),
@@ -866,7 +881,7 @@ impl OwnerGate {
     /// A failed/canceled lease must not silently become available after prepare.
     /// The trusted adapter must mark begin_prepare BEFORE any journal write.
     /// Release during preparing or any unsettled phase quarantines.
-    pub fn release(&mut self, lease: Lease) -> Result<(), GateError> {
+    fn release(&mut self, lease: Lease) -> Result<(), GateError> {
         let active = self.active(lease)?;
         if !matches!(active.phase, Phase::Acquired | Phase::Settled) {
             self.state = State::Quarantined;
@@ -946,7 +961,7 @@ mod tests {
         let authorized = crate::local_auth::AuthorizedRequest::fixture(
             request(), server, std::time::Instant::now() + Duration::from_secs(5));
         let mut gate = OwnerGate::new([2; 16]).unwrap();
-        let (lease, plan) = gate.with_fenced_mutation(
+        let plan = gate.with_fenced_mutation(
             &directory, uid, Duration::from_secs(1), authorized,
             || {
                 assert!(matches!(
@@ -961,17 +976,23 @@ mod tests {
                 assert_eq!(gate.terminal(lease, TerminalReadback {
                     transaction: [4; 16], inventory: plan.after().clone(),
                 })?, Resolution::Committed);
-                Ok((lease, plan))
+                let mut committed = plan.after().clone();
+                committed.revision += 1;
+                gate.settled(lease, SettledReadback {
+                    transaction: [4; 16], request_id: request().request_id(),
+                    resolution: Resolution::Committed, current: committed,
+                })?;
+                // The response must be completed inside this callback. The
+                // process fence remains held until callback return + release.
+                assert!(matches!(
+                    ProcessFence::acquire(&directory, uid, Duration::from_millis(40)),
+                    Err(FenceError::TimedOut)
+                ));
+                Ok(plan)
             }).unwrap();
-        assert!(matches!(
-            ProcessFence::acquire(&directory, uid, Duration::from_millis(40)),
-            Err(FenceError::TimedOut)
-        ), "gate must retain lock if the operation returns before durable settlement");
-
-        finish(&mut gate, lease, &plan, Resolution::Committed);
 
         let next_owner = ProcessFence::acquire(&directory, uid, Duration::from_secs(1))
-            .expect("successful settlement and release must release the OS fence");
+            .expect("successful settlement, response callback and release must release OS fence");
         drop(next_owner);
         drop(gate);
         std::fs::remove_dir_all(directory).unwrap();
@@ -992,7 +1013,7 @@ mod tests {
             let _ = gate.with_fenced_mutation(
                 &directory, uid, Duration::from_secs(1), authorized,
                 || Ok::<_, ()>(before()),
-                |_gate, _lease, _plan, _reply| -> Result<(), GateError> {
+                |_gate, _lease, _plan, _reply| -> Result<(), ()> {
                     panic!("simulated owner interruption after acquisition");
                 });
         }));
