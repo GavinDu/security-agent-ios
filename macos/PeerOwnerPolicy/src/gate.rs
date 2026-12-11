@@ -357,7 +357,7 @@ impl OwnerGate {
                 // A completed read-only operation returns to Idle. A mutation
                 // that is still active retains the guard until release().
                 if matches!(self.state, State::Idle) {
-                    self.process_fence.take();
+                    drop(self.process_fence.take());
                 }
                 Ok(value)
             }
@@ -889,7 +889,7 @@ impl OwnerGate {
         }
         self.state = State::Idle;
         #[cfg(unix)]
-        self.process_fence.take();
+        drop(self.process_fence.take());
         Ok(())
     }
 }
