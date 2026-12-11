@@ -121,3 +121,23 @@ alone are not cryptographic evidence. No live enrollment or Go added.
 Separate from one-shot SAPF/EOF, this owner-policy service admits an exact locally approved SAPC frame, retaining the same Unix connection and exclusive in-process gate through a length-bounded SACG signed grant and SACA terminal acknowledgment (exact EOF required after acknowledgment). The 30-second maximum approval lifetime is absolute; each initial read/grant write is additionally bounded by five seconds. No socket or lease escapes the service. A missing/invalid terminal proof, deadline, drift, I/O error or panic after acquisition quarantines the owner. A normal EOF is NOT proof of successful remote settlement to the client.
 
 Wire shape: SAPC uses the same fixed public fields as SAPF with distinct magic. SACG and SACA each use four ASCII magic bytes, four-byte big-endian payload length, then 1–8192 opaque bytes. The trusted backend must independently authenticate the remote client, mint unpredictable unique lease IDs with durable replay protection, issue an authenticated grant binding the full SAPC context, lease ID, signer, daemon generation, roster, lifetime and unpredictable server challenge, and verify the authenticated terminal assertion against exact issued bytes and independent durable evidence. It must also hold actual cross-process exclusion, bound callbacks, and reconcile after restart. The crate provides no production backend, iOS client, or BoringTun peer mutation. Do not use a fixture backend as authority. No live deployment or marker retirement.
+
+
+## Process-fenced owner transaction integration
+
+`OwnerGate::with_process_fence` now binds the fixed-path Rust `ProcessFence`
+to the owner state machine. The operation closure starts only after the OS
+lock is acquired, so the trusted adapter must capture its authoritative
+roster inside that closure. If a mutation remains active when the closure
+returns, the gate retains the lock until exact terminal settlement and
+`release`. Quarantine and panic retain the lock until the gate is dropped
+(process exit), allowing the next daemon generation to reconcile durable
+state before admitting a writer. Nested acquisition is refused.
+
+The API does not create/provision the root-owned directory, authenticate the
+iPhone or local app, establish roster provenance, or supply a live BoringTun
+adapter. It provides a transaction-lifetime integration point so the real
+owner can enforce cross-process exclusion over the complete mutation rather
+than relying on a detached lock primitive. Tests verify contention during a
+pending transaction, release only after exact durable settlement, and panic
+quarantine/process-exit recovery.
