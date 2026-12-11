@@ -13,6 +13,7 @@ pub enum GateError {
 }
 
 /// Failure at one of the trusted boundaries of a fenced mutation entry.
+#[cfg(unix)]
 pub enum FencedMutationError<E> {
     Fence(crate::process_fence::FenceError),
     Capture(E),
