@@ -14,6 +14,7 @@ pub enum GateError {
 
 /// Failure at one of the trusted boundaries of a fenced mutation entry.
 #[cfg(unix)]
+#[derive(Debug)]
 pub enum FencedMutationError<E> {
     Fence(crate::process_fence::FenceError),
     Capture(E),
@@ -470,7 +471,7 @@ impl OwnerGate {
 
     /// Trusted internal acquisition after the process fence and roster capture.
     #[cfg(unix)]
-    fn acquire_authorized(&mut self, authorized: crate::local_auth::AuthorizedRequest,
+    pub(crate) fn acquire_authorized(&mut self, authorized: crate::local_auth::AuthorizedRequest,
         before: PublicRoster)
         -> Result<(Lease, Plan, std::os::unix::net::UnixStream), GateError>
     {
@@ -507,7 +508,7 @@ impl OwnerGate {
     /// can get a detached socket or lease. This is not a live listener,
     /// a grant issuer, a process fence, or an implementation of signing.
     #[cfg(unix)]
-    fn serve_freshness(&mut self, authorized: crate::local_auth::AuthorizedFreshness,
+    pub(crate) fn serve_freshness(&mut self, authorized: crate::local_auth::AuthorizedFreshness,
         backend: &mut impl FreshnessBackend) -> FreshnessServiceResult
     {
         match self.state {
@@ -564,7 +565,7 @@ impl OwnerGate {
     /// Caller holds the actual cross-process fence throughout. EOF alone
     /// is not an authenticated success response to the client.
     #[cfg(unix)]
-    fn serve_continuation(&mut self, authorized: crate::local_auth::AuthorizedContinuation,
+    pub(crate) fn serve_continuation(&mut self, authorized: crate::local_auth::AuthorizedContinuation,
         backend: &mut impl ContinuationBackend) -> ContinuationResult
     {
         self.serve_continuation_inner(authorized, backend, false)
@@ -573,7 +574,7 @@ impl OwnerGate {
     /// Explicit settlement-required policy, selected by trusted owner
     /// before serving the stream; no network-controlled downgrade.
     #[cfg(unix)]
-    fn serve_settled_continuation(&mut self, authorized: crate::local_auth::AuthorizedContinuation,
+    pub(crate) fn serve_settled_continuation(&mut self, authorized: crate::local_auth::AuthorizedContinuation,
         backend: &mut impl ContinuationBackend) -> ContinuationResult
     {
         self.serve_continuation_inner(authorized, backend, true)
@@ -956,7 +957,7 @@ mod tests {
             },
             |gate, lease, plan, _reply| {
                 prepare(gate, lease, &plan);
-                assert_eq!(gate.take_dispatch(lease, [4; 16])?, plan.delta());
+                assert!(gate.take_dispatch(lease, [4; 16])? == plan.delta());
                 assert_eq!(gate.terminal(lease, TerminalReadback {
                     transaction: [4; 16], inventory: plan.after().clone(),
                 })?, Resolution::Committed);
