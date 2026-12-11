@@ -125,14 +125,17 @@ Wire shape: SAPC uses the same fixed public fields as SAPF with distinct magic. 
 
 ## Process-fenced owner transaction integration
 
-`OwnerGate::with_process_fence` now binds the fixed-path Rust `ProcessFence`
-to the owner state machine. The operation closure starts only after the OS
-lock is acquired, so the trusted adapter must capture its authoritative
-roster inside that closure. If a mutation remains active when the closure
-returns, the gate retains the lock until exact terminal settlement and
-`release`. Quarantine and panic retain the lock until the gate is dropped
-(process exit), allowing the next daemon generation to reconcile durable
-state before admitting a writer. Nested acquisition is refused.
+`OwnerGate::with_fenced_mutation` is now the public peer-mutation entry. It
+acquires the fixed-path Rust `ProcessFence` before invoking the authoritative
+roster-capture callback, then supplies the connection, exact plan and gate to
+the transaction callback. The internal fence wrapper retains the lock if a
+mutation remains active when that callback returns; the gate releases it only
+after exact terminal settlement and `release`. Quarantine and panic retain
+the lock until the gate is dropped (process exit), allowing the next daemon
+generation to reconcile durable state before admitting a writer. Nested
+acquisition is refused. Read-only freshness and continuation entrypoints also
+have explicit `*_fenced` public wrappers; their unfenced implementations are
+private.
 
 The API does not create/provision the root-owned directory, authenticate the
 iPhone or local app, establish roster provenance, or supply a live BoringTun
