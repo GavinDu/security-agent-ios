@@ -128,11 +128,13 @@ Wire shape: SAPC uses the same fixed public fields as SAPF with distinct magic. 
 `OwnerGate::with_fenced_mutation` is now the public peer-mutation entry. It
 acquires the fixed-path Rust `ProcessFence` before invoking the authoritative
 roster-capture callback, then supplies the connection, exact plan and gate to
-the transaction callback. The internal fence wrapper retains the lock if a
-mutation remains active when that callback returns; the gate releases it only
-after exact terminal settlement and `release`. Quarantine and panic retain
-the lock until the gate is dropped (process exit), allowing the next daemon
-generation to reconcile durable state before admitting a writer. Nested
+the transaction callback. The callback receives a borrowed original stream
+and must complete the bounded response before returning success. The wrapper
+then releases only an acquired-but-unmodified or exactly settled transaction;
+an unfinished phase, callback error or panic quarantines and retains the lock
+until the gate is dropped (process exit), allowing the next daemon generation
+to reconcile durable state before admitting a writer. The lease and stream
+cannot be moved out of the callback through the safe API. Nested
 acquisition is refused. Read-only freshness and continuation entrypoints also
 have explicit `*_fenced` public wrappers; their unfenced implementations are
 private.
