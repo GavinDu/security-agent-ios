@@ -48,6 +48,7 @@ pub enum FenceError {
     InvalidLockFile,
     InvalidTimeout,
     TimedOut,
+    AlreadyHeld,
 }
 
 impl From<io::Error> for FenceError {
