@@ -1000,6 +1000,42 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn successful_callback_without_terminal_settlement_quarantines_and_keeps_lock() {
+        use crate::process_fence::{FenceError, ProcessFence};
+        use std::{os::unix::net::UnixStream, time::Duration};
+
+        let (directory, uid) = fence_fixture();
+        let (server, _client) = UnixStream::pair().unwrap();
+        let authorized = crate::local_auth::AuthorizedRequest::fixture(
+            request(), server, std::time::Instant::now() + Duration::from_secs(5));
+        let mut gate = OwnerGate::new([2; 16]).unwrap();
+        let result = gate.with_fenced_mutation(
+            &directory, uid, Duration::from_secs(1), authorized,
+            || Ok::<_, ()>(before()),
+            |gate, lease, plan, _reply| {
+                prepare(gate, lease, &plan);
+                gate.take_dispatch(lease, [4; 16])?;
+                gate.terminal(lease, TerminalReadback {
+                    transaction: [4; 16], inventory: plan.after().clone(),
+                })?;
+                // Deliberately omit durable settlement readback.
+                Ok(())
+            });
+        assert!(matches!(result, Err(FencedMutationError::Gate(GateError::Quarantined))));
+        assert!(matches!(gate.state, State::Quarantined));
+        assert!(matches!(
+            ProcessFence::acquire(&directory, uid, Duration::from_millis(40)),
+            Err(FenceError::TimedOut)
+        ), "an incomplete terminal transaction must not release its OS fence");
+        drop(gate);
+        let recovered = ProcessFence::acquire(&directory, uid, Duration::from_secs(1))
+            .expect("process exit releases the fence for startup reconciliation");
+        drop(recovered);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn panic_quarantines_and_retains_process_fence_until_gate_drop() {
         use crate::process_fence::{FenceError, ProcessFence};
         use std::{os::unix::net::UnixStream, time::Duration};
