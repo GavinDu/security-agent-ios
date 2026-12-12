@@ -311,19 +311,22 @@ mod tests {
         let f = Fixture::new();
         let actual_uid = fs::metadata(&f.0).unwrap().uid();
         assert!(SettlementLedger::open_for_uid(&f.0, actual_uid).is_ok());
-        assert_eq!(
+        assert!(matches!(
             SettlementLedger::open_for_uid(&f.0, actual_uid.wrapping_add(1)),
             Err(LedgerError::InvalidDirectory)
-        );
+        ));
         let alias = f.0.parent().unwrap().join(".").join(f.0.file_name().unwrap());
-        assert!(SettlementLedger::open_for_uid(&alias, actual_uid).is_ok());
+        assert!(matches!(
+            SettlementLedger::open_for_uid(&alias, actual_uid),
+            Err(LedgerError::InvalidDirectory)
+        ));
         let wrong_mode = f.0.join("child");
         fs::create_dir(&wrong_mode).unwrap();
         fs::set_permissions(&wrong_mode, fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(
+        assert!(matches!(
             SettlementLedger::open_for_uid(&wrong_mode, actual_uid),
             Err(LedgerError::InvalidDirectory)
-        );
+        ));
     }
 
     #[test]
