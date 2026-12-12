@@ -939,7 +939,11 @@ mod tests {
     #[cfg(unix)]
     fn fence_fixture() -> (std::path::PathBuf, u32) {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let path = std::env::temp_dir().join(format!(
+        // macOS exposes the temporary directory through a non-canonical
+        // /var alias on some runners. ProcessFence intentionally rejects
+        // aliases, so fixtures must pass the canonical parent path too.
+        let root = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let path = root.join(format!(
             "sa-owner-gate-{}-{}",
             std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
@@ -961,7 +965,7 @@ mod tests {
         let authorized = crate::local_auth::AuthorizedRequest::fixture(
             request(), server, std::time::Instant::now() + Duration::from_secs(5));
         let mut gate = OwnerGate::new([2; 16]).unwrap();
-        let plan = gate.with_fenced_mutation(
+        let _plan = gate.with_fenced_mutation(
             &directory, uid, Duration::from_secs(1), authorized,
             || {
                 assert!(matches!(
