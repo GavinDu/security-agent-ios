@@ -315,11 +315,17 @@ mod tests {
             SettlementLedger::open_for_uid(&f.0, actual_uid.wrapping_add(1)),
             Err(LedgerError::InvalidDirectory)
         ));
-        let alias = f.0.parent().unwrap().join(".").join(f.0.file_name().unwrap());
+        let alias_parent = f.0.parent().unwrap().join(format!(
+            "security-agent-settlement-alias-{}", std::process::id()
+        ));
+        let _ = fs::remove_file(&alias_parent);
+        symlink(f.0.parent().unwrap(), &alias_parent).unwrap();
+        let alias = alias_parent.join(f.0.file_name().unwrap());
         assert!(matches!(
             SettlementLedger::open_for_uid(&alias, actual_uid),
             Err(LedgerError::InvalidDirectory)
         ));
+        fs::remove_file(alias_parent).unwrap();
         let wrong_mode = f.0.join("child");
         fs::create_dir(&wrong_mode).unwrap();
         fs::set_permissions(&wrong_mode, fs::Permissions::from_mode(0o755)).unwrap();
