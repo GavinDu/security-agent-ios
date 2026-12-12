@@ -45,6 +45,24 @@ impl SettlementLedger {
         Ok(Self { root: canonical })
     }
 
+    /// Open the journal only when its directory is owned by the daemon UID.
+    ///
+    /// Production callers must pass the UID established from the installed
+    /// service identity (normally 0), not a value derived from an incoming
+    /// request. The caller must also hold the same process fence used for
+    /// roster mutation and validate the directory's ancestors through that
+    /// fence; this check does not replace either requirement.
+    pub fn open_for_uid(root: &Path, expected_uid: u32) -> Result<Self, LedgerError> {
+        let ledger = Self::open(root)?;
+        let metadata = fs::symlink_metadata(&ledger.root).map_err(|_| LedgerError::InvalidDirectory)?;
+        if !metadata.file_type().is_dir() || metadata.uid() != expected_uid
+            || metadata.permissions().mode() & 0o7777 != 0o700
+        {
+            return Err(LedgerError::InvalidDirectory);
+        }
+        Ok(ledger)
+    }
+
     fn path(&self, request: Id) -> Result<PathBuf, LedgerError> {
         if !nonzero(&request) { return Err(LedgerError::InvalidRecord); }
         let name: String = request.iter().map(|b| format!("{b:02x}")).collect();
@@ -286,6 +304,26 @@ mod tests {
     }
     impl Drop for Fixture {
         fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    #[test]
+    fn owner_checked_open_requires_the_installed_daemon_uid() {
+        let f = Fixture::new();
+        let actual_uid = fs::metadata(&f.0).unwrap().uid();
+        assert!(SettlementLedger::open_for_uid(&f.0, actual_uid).is_ok());
+        assert_eq!(
+            SettlementLedger::open_for_uid(&f.0, actual_uid.wrapping_add(1)),
+            Err(LedgerError::InvalidDirectory)
+        );
+        let alias = f.0.parent().unwrap().join(".").join(f.0.file_name().unwrap());
+        assert!(SettlementLedger::open_for_uid(&alias, actual_uid).is_ok());
+        let wrong_mode = f.0.join("child");
+        fs::create_dir(&wrong_mode).unwrap();
+        fs::set_permissions(&wrong_mode, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            SettlementLedger::open_for_uid(&wrong_mode, actual_uid),
+            Err(LedgerError::InvalidDirectory)
+        );
     }
 
     #[test]
