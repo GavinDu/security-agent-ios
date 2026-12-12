@@ -221,6 +221,7 @@ class SafeBranchPruneWiringTests(unittest.TestCase):
         for text in (
             'REPOSITORY = "GavinDu/security-agent-ios"',
             '("feature/fenced-peer-owner-gate", 321)',
+            '("feature/settlement-ledger-owner-check", 322)',
             '("fix/ios-underlay-dns-host-155", 156)',
             '("fix/ios-pairing-confirmation-157", 158)',
             '("fix/ios-private-webkit-store-159", 160)',
