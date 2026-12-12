@@ -220,6 +220,7 @@ class SafeBranchPruneWiringTests(unittest.TestCase):
     def test_exact_current_sha_and_allowlist_before_delete(self):
         for text in (
             'REPOSITORY = "GavinDu/security-agent-ios"',
+            '("feature/fenced-peer-owner-gate", 321)',
             '("fix/ios-underlay-dns-host-155", 156)',
             '("fix/ios-pairing-confirmation-157", 158)',
             '("fix/ios-private-webkit-store-159", 160)',

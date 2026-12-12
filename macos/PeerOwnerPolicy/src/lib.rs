@@ -2,10 +2,12 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 //! Pure Rust administrative request/plan validation for the future private
-//! BoringTun macOS owner. Includes bounded connected-stream ingress and
-//! macOS peer credential checks and a write-once settlement ledger primitive;
-//! no listener, secrets, integrated roster journal or live peer mutation. A decoded request is
-//! UNTRUSTED: authorization and exclusive daemon fencing must precede use.
+//! BoringTun macOS owner. Includes bounded connected-stream ingress, macOS
+//! peer credential checks, write-once settlement primitives, and an
+//! OwnerGate entrypoint that retains the fixed-path OS process fence across
+//! peer transactions. No listener, secret custody, integrated live roster
+//! adapter or live BoringTun peer mutation is supplied. A decoded request is
+//! UNTRUSTED: authorization and authoritative inventory still precede use.
 //! These types are not capabilities and must never be exposed as an open RPC.
 
 use std::collections::HashSet;

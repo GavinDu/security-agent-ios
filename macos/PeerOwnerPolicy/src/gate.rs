@@ -12,6 +12,16 @@ pub enum GateError {
     Busy, Quarantined, WrongLease, WrongPhase, InvalidPlan, InvalidEvidence, Expired, Exhausted,
 }
 
+/// Failure at one of the trusted boundaries of a fenced mutation entry.
+#[cfg(unix)]
+#[derive(Debug)]
+pub enum FencedMutationError<C, O> {
+    Fence(crate::process_fence::FenceError),
+    Capture(C),
+    Gate(GateError),
+    Operation(O),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resolution { Committed, RolledBack }
 
@@ -298,6 +308,10 @@ pub struct OwnerGate {
     serial: u64,
     state: State,
     last_settled: Option<PublicRoster>,
+    // Retained from authoritative capture until exact settlement and release.
+    // Quarantine keeps the lock until process exit/startup reconciliation.
+    #[cfg(unix)]
+    process_fence: Option<crate::process_fence::ProcessFence>,
 }
 
 impl OwnerGate {
@@ -305,7 +319,54 @@ impl OwnerGate {
     /// alternate writers. No authentication is performed by this constructor.
     pub fn new(generation: Id) -> Result<Self, GateError> {
         if !nonzero(&generation) { return Err(GateError::InvalidPlan); }
-        Ok(Self { generation, serial: 0, state: State::Idle, last_settled: None })
+        Ok(Self { generation, serial: 0, state: State::Idle, last_settled: None,
+            #[cfg(unix)]
+            process_fence: None })
+    }
+
+    /// Run an owner operation while retaining the fixed-path OS process
+    /// fence. Capture the authoritative roster INSIDE the operation closure,
+    /// after this method acquires the lock. Keep prepare, dispatch, terminal
+    /// inventory, durable settlement and response work inside the closure.
+    ///
+    /// If the closure returns with a mutation still active, the gate retains
+    /// the lock until exact settlement and release. Quarantine and panic also
+    /// retain it until this gate is dropped (normally daemon exit), forcing
+    /// the next daemon generation through startup reconciliation. A nested
+    /// acquisition is refused.
+    ///
+    /// This does not provision the private directory, authenticate callers,
+    /// or prove observation provenance. The trusted daemon adapter still
+    /// owes those contracts. Run on a bounded owner worker, never MainActor.
+    #[cfg(unix)]
+    fn with_process_fence<T>(
+        &mut self,
+        directory: &std::path::Path,
+        expected_uid: u32,
+        timeout: std::time::Duration,
+        operation: impl FnOnce(&mut Self) -> T,
+    ) -> Result<T, crate::process_fence::FenceError> {
+        if self.process_fence.is_some() {
+            return Err(crate::process_fence::FenceError::AlreadyHeld);
+        }
+        let fence = crate::process_fence::ProcessFence::acquire(directory, expected_uid, timeout)?;
+        self.process_fence = Some(fence);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| operation(self)));
+        match result {
+            Ok(value) => {
+                // A completed read-only operation returns to Idle. A mutation
+                // that is still active retains the guard until release().
+                if matches!(self.state, State::Idle) {
+                    drop(self.process_fence.take());
+                }
+                Ok(value)
+            }
+            Err(payload) => {
+                self.state = State::Quarantined;
+                // Do not release the lock on uncertain unwind.
+                std::panic::resume_unwind(payload)
+            }
+        }
     }
 
     /// Invoke only for an OS-authenticated caller authorized for exact request.
@@ -340,11 +401,92 @@ impl OwnerGate {
         Ok((lease, plan))
     }
 
-    /// The only public acquisition path on Unix consumes a connection-bound
-    /// authorization. The caller still owes fresh authoritative inventory,
-    /// durable replay checks, and real process exclusion.
+    /// Sole public peer-mutation entry: acquire the process lock first,
+    /// capture the complete authoritative roster second, then keep the lock
+    /// for the entire caller-supplied transaction. If the operation returns
+    /// before exact settlement/release, the OwnerGate retains the lock.
     #[cfg(unix)]
-    pub fn acquire_authorized(&mut self, authorized: crate::local_auth::AuthorizedRequest,
+    pub fn with_fenced_mutation<T, C, O>(
+        &mut self,
+        directory: &std::path::Path,
+        expected_uid: u32,
+        timeout: std::time::Duration,
+        authorized: crate::local_auth::AuthorizedRequest,
+        capture: impl FnOnce() -> Result<PublicRoster, C>,
+        operation: impl FnOnce(&mut Self, Lease, Plan, &mut std::os::unix::net::UnixStream) -> Result<T, O>,
+    ) -> Result<T, FencedMutationError<C, O>> {
+        match self.with_process_fence(directory, expected_uid, timeout, |gate| {
+            let before = capture().map_err(FencedMutationError::Capture)?;
+            let (lease, plan, mut stream) = gate.acquire_authorized(authorized, before)
+                .map_err(FencedMutationError::Gate)?;
+            match operation(gate, lease, plan, &mut stream) {
+                Ok(value) => {
+                    // The response callback has completed while the OS fence
+                    // is still held. Only now may a settled/acquired lease
+                    // release; any unfinished phase quarantines in release().
+                    gate.release(lease).map_err(FencedMutationError::Gate)?;
+                    Ok(value)
+                }
+                Err(error) => {
+                    // Any callback error is ambiguous unless it explicitly
+                    // completed successfully. Never permit a retry in-place.
+                    let _ = gate.quarantine(lease);
+                    Err(FencedMutationError::Operation(error))
+                }
+            }
+        }) {
+            Ok(result) => result,
+            Err(error) => Err(FencedMutationError::Fence(error)),
+        }
+    }
+
+    /// Public read-only freshness service with OS exclusion held through the
+    /// final observation and response on the original authenticated stream.
+    #[cfg(unix)]
+    pub fn serve_freshness_fenced(
+        &mut self,
+        directory: &std::path::Path,
+        expected_uid: u32,
+        timeout: std::time::Duration,
+        authorized: crate::local_auth::AuthorizedFreshness,
+        backend: &mut impl FreshnessBackend,
+    ) -> Result<FreshnessServiceResult, crate::process_fence::FenceError> {
+        self.with_process_fence(directory, expected_uid, timeout,
+            |gate| gate.serve_freshness(authorized, backend))
+    }
+
+    /// Public duplex service with OS exclusion held through grant, terminal
+    /// verification and final observation.
+    #[cfg(unix)]
+    pub fn serve_continuation_fenced(
+        &mut self,
+        directory: &std::path::Path,
+        expected_uid: u32,
+        timeout: std::time::Duration,
+        authorized: crate::local_auth::AuthorizedContinuation,
+        backend: &mut impl ContinuationBackend,
+    ) -> Result<ContinuationResult, crate::process_fence::FenceError> {
+        self.with_process_fence(directory, expected_uid, timeout,
+            |gate| gate.serve_continuation(authorized, backend))
+    }
+
+    /// Settlement-required variant; no EOF-only downgrade is possible.
+    #[cfg(unix)]
+    pub fn serve_settled_continuation_fenced(
+        &mut self,
+        directory: &std::path::Path,
+        expected_uid: u32,
+        timeout: std::time::Duration,
+        authorized: crate::local_auth::AuthorizedContinuation,
+        backend: &mut impl ContinuationBackend,
+    ) -> Result<ContinuationResult, crate::process_fence::FenceError> {
+        self.with_process_fence(directory, expected_uid, timeout,
+            |gate| gate.serve_settled_continuation(authorized, backend))
+    }
+
+    /// Trusted internal acquisition after the process fence and roster capture.
+    #[cfg(unix)]
+    pub(crate) fn acquire_authorized(&mut self, authorized: crate::local_auth::AuthorizedRequest,
         before: PublicRoster)
         -> Result<(Lease, Plan, std::os::unix::net::UnixStream), GateError>
     {
@@ -381,7 +523,7 @@ impl OwnerGate {
     /// can get a detached socket or lease. This is not a live listener,
     /// a grant issuer, a process fence, or an implementation of signing.
     #[cfg(unix)]
-    pub fn serve_freshness(&mut self, authorized: crate::local_auth::AuthorizedFreshness,
+    pub(crate) fn serve_freshness(&mut self, authorized: crate::local_auth::AuthorizedFreshness,
         backend: &mut impl FreshnessBackend) -> FreshnessServiceResult
     {
         match self.state {
@@ -438,7 +580,7 @@ impl OwnerGate {
     /// Caller holds the actual cross-process fence throughout. EOF alone
     /// is not an authenticated success response to the client.
     #[cfg(unix)]
-    pub fn serve_continuation(&mut self, authorized: crate::local_auth::AuthorizedContinuation,
+    pub(crate) fn serve_continuation(&mut self, authorized: crate::local_auth::AuthorizedContinuation,
         backend: &mut impl ContinuationBackend) -> ContinuationResult
     {
         self.serve_continuation_inner(authorized, backend, false)
@@ -447,7 +589,7 @@ impl OwnerGate {
     /// Explicit settlement-required policy, selected by trusted owner
     /// before serving the stream; no network-controlled downgrade.
     #[cfg(unix)]
-    pub fn serve_settled_continuation(&mut self, authorized: crate::local_auth::AuthorizedContinuation,
+    pub(crate) fn serve_settled_continuation(&mut self, authorized: crate::local_auth::AuthorizedContinuation,
         backend: &mut impl ContinuationBackend) -> ContinuationResult
     {
         self.serve_continuation_inner(authorized, backend, true)
@@ -739,13 +881,15 @@ impl OwnerGate {
     /// A failed/canceled lease must not silently become available after prepare.
     /// The trusted adapter must mark begin_prepare BEFORE any journal write.
     /// Release during preparing or any unsettled phase quarantines.
-    pub fn release(&mut self, lease: Lease) -> Result<(), GateError> {
+    pub(crate) fn release(&mut self, lease: Lease) -> Result<(), GateError> {
         let active = self.active(lease)?;
         if !matches!(active.phase, Phase::Acquired | Phase::Settled) {
             self.state = State::Quarantined;
             return Err(GateError::Quarantined);
         }
         self.state = State::Idle;
+        #[cfg(unix)]
+        drop(self.process_fence.take());
         Ok(())
     }
 }
@@ -790,6 +934,140 @@ mod tests {
             transaction: [4; 16], request_id: request().request_id(), resolution, current: roster,
         }).unwrap();
         gate.release(lease).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn fence_fixture() -> (std::path::PathBuf, u32) {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // macOS exposes the temporary directory through a non-canonical
+        // /var alias on some runners. ProcessFence intentionally rejects
+        // aliases, so fixtures must pass the canonical parent path too.
+        let root = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let path = root.join(format!(
+            "sa-owner-gate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let uid = std::fs::metadata(&path).unwrap().uid();
+        (path, uid)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_fence_is_retained_until_transaction_settlement_and_release() {
+        use crate::process_fence::{FenceError, ProcessFence};
+        use std::{os::unix::net::UnixStream, time::Duration};
+
+        let (directory, uid) = fence_fixture();
+        let (server, _client) = UnixStream::pair().unwrap();
+        let authorized = crate::local_auth::AuthorizedRequest::fixture(
+            request(), server, std::time::Instant::now() + Duration::from_secs(5));
+        let mut gate = OwnerGate::new([2; 16]).unwrap();
+        let _plan = gate.with_fenced_mutation(
+            &directory, uid, Duration::from_secs(1), authorized,
+            || {
+                assert!(matches!(
+                    ProcessFence::acquire(&directory, uid, Duration::from_millis(40)),
+                    Err(FenceError::TimedOut)
+                ), "authoritative capture must run after OS fence acquisition");
+                Ok::<_, ()>(before())
+            },
+            |gate, lease, plan, _reply| {
+                prepare(gate, lease, &plan);
+                assert!(gate.take_dispatch(lease, [4; 16])? == plan.delta());
+                assert_eq!(gate.terminal(lease, TerminalReadback {
+                    transaction: [4; 16], inventory: plan.after().clone(),
+                })?, Resolution::Committed);
+                let mut committed = plan.after().clone();
+                committed.revision += 1;
+                gate.settled(lease, SettledReadback {
+                    transaction: [4; 16], request_id: request().request_id(),
+                    resolution: Resolution::Committed, current: committed,
+                })?;
+                // The response must be completed inside this callback. The
+                // process fence remains held until callback return + release.
+                assert!(matches!(
+                    ProcessFence::acquire(&directory, uid, Duration::from_millis(40)),
+                    Err(FenceError::TimedOut)
+                ));
+                Ok::<Plan, GateError>(plan)
+            }).unwrap();
+
+        let next_owner = ProcessFence::acquire(&directory, uid, Duration::from_secs(1))
+            .expect("successful settlement, response callback and release must release OS fence");
+        drop(next_owner);
+        drop(gate);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn successful_callback_without_terminal_settlement_quarantines_and_keeps_lock() {
+        use crate::process_fence::{FenceError, ProcessFence};
+        use std::{os::unix::net::UnixStream, time::Duration};
+
+        let (directory, uid) = fence_fixture();
+        let (server, _client) = UnixStream::pair().unwrap();
+        let authorized = crate::local_auth::AuthorizedRequest::fixture(
+            request(), server, std::time::Instant::now() + Duration::from_secs(5));
+        let mut gate = OwnerGate::new([2; 16]).unwrap();
+        let result = gate.with_fenced_mutation(
+            &directory, uid, Duration::from_secs(1), authorized,
+            || Ok::<_, ()>(before()),
+            |gate, lease, plan, _reply| {
+                prepare(gate, lease, &plan);
+                gate.take_dispatch(lease, [4; 16])?;
+                gate.terminal(lease, TerminalReadback {
+                    transaction: [4; 16], inventory: plan.after().clone(),
+                })?;
+                // Deliberately omit durable settlement readback.
+                Ok::<(), GateError>(())
+            });
+        assert!(matches!(result, Err(FencedMutationError::Gate(GateError::Quarantined))));
+        assert!(matches!(gate.state, State::Quarantined));
+        assert!(matches!(
+            ProcessFence::acquire(&directory, uid, Duration::from_millis(40)),
+            Err(FenceError::TimedOut)
+        ), "an incomplete terminal transaction must not release its OS fence");
+        drop(gate);
+        let recovered = ProcessFence::acquire(&directory, uid, Duration::from_secs(1))
+            .expect("process exit releases the fence for startup reconciliation");
+        drop(recovered);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn panic_quarantines_and_retains_process_fence_until_gate_drop() {
+        use crate::process_fence::{FenceError, ProcessFence};
+        use std::{os::unix::net::UnixStream, time::Duration};
+
+        let (directory, uid) = fence_fixture();
+        let (server, _client) = UnixStream::pair().unwrap();
+        let authorized = crate::local_auth::AuthorizedRequest::fixture(
+            request(), server, std::time::Instant::now() + Duration::from_secs(5));
+        let mut gate = OwnerGate::new([2; 16]).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = gate.with_fenced_mutation(
+                &directory, uid, Duration::from_secs(1), authorized,
+                || Ok::<_, ()>(before()),
+                |_gate, _lease, _plan, _reply| -> Result<(), ()> {
+                    panic!("simulated owner interruption after acquisition");
+                });
+        }));
+        assert!(result.is_err());
+        assert!(matches!(gate.state, State::Quarantined));
+        assert!(matches!(
+            ProcessFence::acquire(&directory, uid, Duration::from_millis(40)),
+            Err(FenceError::TimedOut)
+        ), "uncertain owner state must retain the OS fence");
+        drop(gate);
+        let recovered = ProcessFence::acquire(&directory, uid, Duration::from_secs(1))
+            .expect("dropping the failed owner releases the lock for startup reconciliation");
+        drop(recovered);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

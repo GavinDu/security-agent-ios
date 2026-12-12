@@ -121,3 +121,28 @@ alone are not cryptographic evidence. No live enrollment or Go added.
 Separate from one-shot SAPF/EOF, this owner-policy service admits an exact locally approved SAPC frame, retaining the same Unix connection and exclusive in-process gate through a length-bounded SACG signed grant and SACA terminal acknowledgment (exact EOF required after acknowledgment). The 30-second maximum approval lifetime is absolute; each initial read/grant write is additionally bounded by five seconds. No socket or lease escapes the service. A missing/invalid terminal proof, deadline, drift, I/O error or panic after acquisition quarantines the owner. A normal EOF is NOT proof of successful remote settlement to the client.
 
 Wire shape: SAPC uses the same fixed public fields as SAPF with distinct magic. SACG and SACA each use four ASCII magic bytes, four-byte big-endian payload length, then 1–8192 opaque bytes. The trusted backend must independently authenticate the remote client, mint unpredictable unique lease IDs with durable replay protection, issue an authenticated grant binding the full SAPC context, lease ID, signer, daemon generation, roster, lifetime and unpredictable server challenge, and verify the authenticated terminal assertion against exact issued bytes and independent durable evidence. It must also hold actual cross-process exclusion, bound callbacks, and reconcile after restart. The crate provides no production backend, iOS client, or BoringTun peer mutation. Do not use a fixture backend as authority. No live deployment or marker retirement.
+
+
+## Process-fenced owner transaction integration
+
+`OwnerGate::with_fenced_mutation` is now the public peer-mutation entry. It
+acquires the fixed-path Rust `ProcessFence` before invoking the authoritative
+roster-capture callback, then supplies the connection, exact plan and gate to
+the transaction callback. The callback receives a borrowed original stream
+and must complete the bounded response before returning success. The wrapper
+then releases only an acquired-but-unmodified or exactly settled transaction;
+an unfinished phase, callback error or panic quarantines and retains the lock
+until the gate is dropped (process exit), allowing the next daemon generation
+to reconcile durable state before admitting a writer. The lease and stream
+cannot be moved out of the callback through the safe API. Nested
+acquisition is refused. Read-only freshness and continuation entrypoints also
+have explicit `*_fenced` public wrappers; their unfenced implementations are
+private.
+
+The API does not create/provision the root-owned directory, authenticate the
+iPhone or local app, establish roster provenance, or supply a live BoringTun
+adapter. It provides a transaction-lifetime integration point so the real
+owner can enforce cross-process exclusion over the complete mutation rather
+than relying on a detached lock primitive. Tests verify contention during a
+pending transaction, release only after exact durable settlement, and panic
+quarantine/process-exit recovery.

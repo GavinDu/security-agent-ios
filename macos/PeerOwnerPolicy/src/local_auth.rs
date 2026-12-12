@@ -61,6 +61,11 @@ impl AuthorizedRequest {
         if Instant::now() >= self.expires { return None; }
         Some((self.request, self.stream))
     }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(request: UntrustedRequest, stream: UnixStream, expires: Instant) -> Self {
+        Self { request, stream, expires }
+    }
 }
 
 /// Check actual OS credentials before reading any bytes, then require
