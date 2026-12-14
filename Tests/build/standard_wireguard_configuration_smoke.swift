@@ -23,7 +23,8 @@ struct StandardWireGuardConfigurationSmoke {
         let parsed = try StandardWireGuardConfiguration.parse(valid)
         precondition(parsed.peers.count == 1)
         precondition(parsed.peers[0].endpoint.serialized == "[2001:db8::1]:51820")
-        precondition(try StandardWireGuardConfiguration.parse(parsed.serialized()) == parsed)
+        let roundTrip = try StandardWireGuardConfiguration.parse(parsed.serialized())
+        precondition(roundTrip == parsed)
 
         let broad = valid.replacingOccurrences(of: "10.8.0.0/24", with: "0.0.0.0/0")
         do {
