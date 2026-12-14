@@ -122,12 +122,14 @@ final class StandardWireGuardConfigurationTests: XCTestCase {
 
     func testRejectsInvalidPrefixesPortsAndBroadRoutes() {
         let invalidAddress = configuration().replacingOccurrences(of: "10.8.0.2/32", with: "10.8.0.2/33")
+        let broadInterfaceAddress = configuration().replacingOccurrences(of: "10.8.0.2/32", with: "10.0.0.2/8")
+        let publicInterfaceAddress = configuration().replacingOccurrences(of: "10.8.0.2/32", with: "8.8.8.8/32")
         let invalidPort = configuration().replacingOccurrences(of: "51820", with: "0")
         let defaultRoute = configuration().replacingOccurrences(of: "10.8.0.0/24", with: "0.0.0.0/0")
         let broadPrivateRoute = configuration().replacingOccurrences(of: "10.8.0.0/24", with: "10.0.0.0/8")
         let publicRoute = configuration().replacingOccurrences(of: "10.8.0.0/24", with: "8.8.8.0/24")
         let malformedNumericEndpoint = configuration().replacingOccurrences(of: "home.example.org", with: "999.999.999.999")
-        for input in [invalidAddress, invalidPort, defaultRoute, broadPrivateRoute, publicRoute, malformedNumericEndpoint] {
+        for input in [invalidAddress, broadInterfaceAddress, publicInterfaceAddress, invalidPort, defaultRoute, broadPrivateRoute, publicRoute, malformedNumericEndpoint] {
             XCTAssertThrowsError(try StandardWireGuardConfiguration.parse(input))
         }
     }
