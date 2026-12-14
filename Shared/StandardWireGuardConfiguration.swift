@@ -165,7 +165,7 @@ struct StandardWireGuardConfiguration: Equatable, CustomStringConvertible {
         let privateKey = try required("PrivateKey", in: rawInterface)
         try validateKey(privateKey)
         let addresses = try commaValues(required("Address", in: rawInterface))
-        for address in addresses { guard parseCIDR(address, route: false) != nil else { throw ParseError.invalidValue } }
+        for address in addresses { guard parseCIDR(address) != nil else { throw ParseError.invalidValue } }
 
         let dns: [String]
         if let rawDNS = rawInterface["DNS"] {
@@ -199,7 +199,7 @@ struct StandardWireGuardConfiguration: Equatable, CustomStringConvertible {
 
             let allowedIPs = try commaValues(required("AllowedIPs", in: rawPeer))
             for route in allowedIPs {
-                guard let parsed = parseCIDR(route, route: true) else { throw ParseError.invalidValue }
+                guard let parsed = parseCIDR(route) else { throw ParseError.invalidValue }
                 guard isApprovedPrivateRoute(parsed) else { throw ParseError.unsafeRoute }
             }
 
@@ -274,7 +274,7 @@ struct StandardWireGuardConfiguration: Equatable, CustomStringConvertible {
     }
 
     private static func parseCIDR(
-        _ value: String, route: Bool
+        _ value: String
     ) -> (family: Int, bytes: [UInt8], prefix: Int)? {
         let parts = value.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
         guard parts.count == 2,
@@ -283,7 +283,6 @@ struct StandardWireGuardConfiguration: Equatable, CustomStringConvertible {
               let address = parseIPAddress(String(parts[0])) else { return nil }
         let maximum = address.family == 4 ? 32 : 128
         guard (0...maximum).contains(prefix) else { return nil }
-        if route && prefix == 0 { return nil }
         return (address.family, address.bytes, prefix)
     }
 
