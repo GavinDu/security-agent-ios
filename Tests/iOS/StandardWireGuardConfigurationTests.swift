@@ -31,6 +31,9 @@ final class StandardWireGuardConfigurationTests: XCTestCase {
         XCTAssertEqual(parsed.interface.dns, ["10.8.0.1", "fd86:ea04:1111::1"])
         XCTAssertEqual(parsed.peers.count, 1)
         XCTAssertEqual(parsed.peers[0].allowedIPs, ["10.8.0.0/24", "fd86:ea04:1111::/64"])
+        XCTAssertFalse(String(reflecting: parsed).contains(privateKey))
+        XCTAssertFalse(String(reflecting: parsed.interface).contains(privateKey))
+        XCTAssertFalse(String(reflecting: parsed.peers[0]).contains(publicKey))
         XCTAssertEqual(try StandardWireGuardConfiguration.parse(parsed.serialized()), parsed)
     }
 
@@ -54,6 +57,7 @@ final class StandardWireGuardConfigurationTests: XCTestCase {
         XCTAssertEqual(parsed.interface.mtu, 1420)
         XCTAssertEqual(parsed.interface.listenPort, 51821)
         XCTAssertEqual(parsed.peers[0].presharedKey, psk)
+        XCTAssertFalse(String(reflecting: parsed.peers[0]).contains(psk))
         XCTAssertEqual(parsed.peers[0].persistentKeepalive, 25)
         XCTAssertEqual(parsed.peers[0].endpoint.serialized, "[2001:db8::1]:51820")
     }
