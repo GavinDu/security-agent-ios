@@ -181,7 +181,10 @@ struct StandardWireGuardConfiguration: Equatable, CustomStringConvertible, Custo
         let privateKey = try required("PrivateKey", in: rawInterface)
         try validateKey(privateKey)
         let addresses = try commaValues(required("Address", in: rawInterface))
-        for address in addresses { guard parseCIDR(address) != nil else { throw ParseError.invalidValue } }
+        for address in addresses {
+            guard let parsedAddress = parseCIDR(address) else { throw ParseError.invalidValue }
+            guard isApprovedPrivateRoute(parsedAddress) else { throw ParseError.unsafeRoute }
+        }
 
         let dns: [String]
         if let rawDNS = rawInterface["DNS"] {
