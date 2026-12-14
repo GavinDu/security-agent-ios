@@ -84,6 +84,12 @@ final class StandardWireGuardConfigurationTests: XCTestCase {
         Endpoint = other.example.org:51820
         """
         XCTAssertThrowsError(try StandardWireGuardConfiguration.parse(duplicatePeer))
+
+        let duplicatePeerKey = configuration().replacingOccurrences(
+            of: "PublicKey = \(publicKey)",
+            with: "PublicKey = \(publicKey)\\nPublicKey = \(publicKey)"
+        )
+        XCTAssertThrowsError(try StandardWireGuardConfiguration.parse(duplicatePeerKey))
     }
 
     func testRejectsMalformedUnsupportedAndUnicodeInput() {
@@ -92,6 +98,8 @@ final class StandardWireGuardConfigurationTests: XCTestCase {
             "[Interface\nPrivateKey = \(privateKey)",
             "PrivateKey = \(privateKey)",
             configuration().replacingOccurrences(of: "Endpoint =", with: "Unsupported ="),
+            configuration().replacingOccurrences(of: "Address =", with: "Address =").replacingOccurrences(of: "DNS = 10.8.0.1", with: "DNS = not-an-ip"),
+            configuration(interface: "[Interface]\\nPrivateKey = \(privateKey)\\nAddress = 10.8.0.2/32\\nTable = off"),
             configuration().replacingOccurrences(of: "10.8.0.2/32", with: "１０.８.０.２/３２")
         ] {
             XCTAssertThrowsError(try StandardWireGuardConfiguration.parse(input))
