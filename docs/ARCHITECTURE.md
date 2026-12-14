@@ -1,50 +1,145 @@
 # Security Agent iOS — active architecture
 
+## Product direction
+
+The iPhone/iPad agent is a **native-first Swift application**, following the architectural direction of leading AI assistant apps such as ChatGPT and Claude.
+
+- **SwiftUI is the primary UI framework** for navigation, conversations, chat messages, model selection, settings, VPN status, onboarding and agent activity.
+- **UIKit is an intentional supporting framework**, used through focused interoperability where it provides mature platform capabilities or finer control (for example, camera capture, document/media pickers, system presentation, text interaction and accessibility integration). Do not introduce UIKit wrappers when SwiftUI already provides the required behavior.
+- **WKWebView is not the primary chat or application UI.** It may remain as an optional, isolated compatibility surface for a specific existing web-only feature or trusted embedded content. It must not own VPN lifecycle, credentials, conversation state or core agent business logic.
+- Native and any optional web surface use the same versioned agent/API contracts and shared application services. They must not implement separate networking, conversation or credential stores.
+
+This is the target architecture. Existing `ChatWebView` code is legacy/optional compatibility code until replaced or explicitly retained for a bounded feature; its presence does not make WebView the product's primary interface.
+
 ## Deployment boundaries
 
 ```text
-AgentApp.app (SwiftUI)
+AgentApp.app (Swift + SwiftUI, UIKit interop where justified)
+  ├── Native agent UI: conversations, messages, streaming, tools, settings
+  ├── Native onboarding: camera QR scan, profile preview and confirmation
+  ├── Swift application services: API client, conversation state, model metadata
   ├── NETunnelProviderManager (system VPN configuration, status, user consent)
-  ├── pairing QR / CryptoKit X25519 / shared Keychain
-  └── VPN-gated WKWebView -> private agent at 10.8.0.1:8080
+  ├── Keychain-backed credential/profile access
+  └── Optional isolated WKWebView compatibility surface (not primary UI)
+
 PacketTunnel.appex (Swift, NetworkExtension)
   ├── NEPacketTunnelFlow and tunnel network settings
-  ├── Network.framework encrypted UDP underlay (routing pending #65)
+  ├── Network.framework encrypted UDP underlay and routing
   ├── serial lifecycle, handshake and timer orchestration
-  └── Cloudflare BoringTun 0.7.1 Rust staticlib via upstream C ABI
+  └── Cloudflare BoringTun Rust staticlib via upstream C ABI
+
+Shared app services/contracts
+  ├── versioned OpenAI-compatible request/response and streaming events
+  ├── conversation and agent state contracts
+  ├── non-secret VPN/profile metadata and bounded diagnostics
+  └── shared Rust protocol logic only where the platform boundary permits
+
 Shared App Group: public peer endpoint, public key, route mode and bounded events
-Shared Keychain: iPhone X25519 private key and optional PSK (never App Group)
+Shared Keychain: device private key, optional PSK and other device credentials
 Mac Mini: separately managed Rust BoringTun WireGuard server + AgentMac pairing UI
+Home-lab model: private OpenAI-compatible API reached through the configured tunnel
 ```
 
 The iOS app and Mac SwiftUI companion do not link the BoringTun static library.
 Only PacketTunnel owns the C bridging header and Rust archive. The iOS app
-does not run a separate VPN service or expose private keys to the WebView.
+does not run a separate VPN service or expose private keys to the UI or WebView.
+SwiftUI and UIKit are presentation/integration layers; neither owns WireGuard
+protocol state. The PacketTunnel extension owns tunnel execution.
 
-## Versioned QR pairing
+## Native agent application architecture
 
-- iPhone: `{"version":1,"kind":"iphone","publicKey":"<base64>"}`
-- Mac: `{"version":1,"kind":"mac","publicKey":"<base64>","endpoint":"host.example:51820"}`
-- Only public material is encoded. A QR is not authentication: compare the
-  displayed Mac public-key fingerprint through a trusted second channel.
-- Key rotation and per-client address allocation remain #20–#22.
+- SwiftUI owns application navigation, rendering and user interaction.
+- UIKit interoperability is localized behind small adapters and used only when
+  it materially improves platform integration or capability.
+- Swift concurrency and a shared Swift service layer own API requests, streaming,
+  cancellation, retry policy, model metadata and UI-independent conversation state.
+- The native client speaks the home-lab's OpenAI-compatible API. Streaming uses
+  the API's supported streaming protocol (SSE where provided).
+- Conversation persistence and agent orchestration remain gateway/backend-owned;
+  the client must not become a competing source of truth.
+- Both native screens and optional web compatibility features consume the same
+  versioned service contracts. Do not duplicate authentication, API semantics,
+  conversation history or agent execution in JavaScript.
+- The UI must distinguish VPN connected, private endpoint reachable, API
+  authenticated and model responding. A tunnel-start success is not proof that
+  the model is available.
+
+## Standard WireGuard QR onboarding
+
+The primary first-use flow imports a **standard WireGuard client configuration
+QR** generated by the user's existing home-lab WireGuard server.
+
+- Parse the standard `[Interface]` and `[Peer]` configuration format, including
+  required private/public keys, address, endpoint and allowed IPs, plus optional
+  DNS, preshared key and keepalive settings.
+- Validate syntax, key encoding, address/prefix ranges, endpoint and route policy
+  before showing a confirmation preview or installing a profile.
+- A standard WireGuard QR contains client secret material. Treat the scanned
+  payload as a credential: process in memory, stop scanning after a successful
+  scan, never log or persist the raw QR text, and never copy it to diagnostics,
+  analytics or clipboard.
+- Store private keys and optional PSKs in device-only Keychain storage with
+  appropriate accessibility. Keep only non-secret metadata in the App Group.
+  Never put secrets in VPN preferences, UserDefaults, source control or WebView.
+- Do not silently broaden AllowedIPs. Initial onboarding uses the explicitly
+  approved split-tunnel routes; full-tunnel activation remains independently
+  gated by its existing safety requirements.
+- The home-lab API endpoint, model preferences and API credentials are separate
+  from the WireGuard QR. Never embed API tokens in a WireGuard QR.
+- Profile import/replacement requires explicit user confirmation and safe
+  rollback behavior.
+
+The existing versioned public-key pairing protocol remains useful for advanced
+peer enrollment, trusted identity verification and server-side peer management.
+It is not a prerequisite for importing a standard client QR from an already
+configured WireGuard server. Keep those flows distinct; do not reinterpret a
+standard WireGuard configuration as the legacy custom JSON pairing payload.
+
+## VPN and cryptographic boundaries
+
+- The PacketTunnel extension uses Cloudflare BoringTun 0.7.1 from Rust through
+  the reviewed upstream C ABI. **Do not introduce a Go WireGuard implementation.**
+- The iOS app and Mac SwiftUI companion do not link the BoringTun static library.
+  Only PacketTunnel owns the C bridging header and Rust archive.
+- Private keys and PSKs remain device-local and are never exposed to SwiftUI
+  view state, JavaScript, App Group defaults, logs or VPN provider metadata.
+- PacketTunnel performs serial Rust C-ABI calls, bounded buffer handling and
+  authenticated handshake validation before reporting tunnel startup complete.
+- VPN lifecycle, credential lifetime, profile persistence, route changes and
+  rollback remain explicit service/state-machine responsibilities, not view logic.
 
 ## Threat model and constraints
 
 - Private key: device-local, not synced or logged. Revoke a lost device on Mac.
-- WebView: only private agent origin after VPN connectivity; origin and JS
-  bridge isolation are independently tracked in #23 and #24.
+- Optional WebView: disabled unless a specific feature requires it; if enabled,
+  restrict it to a trusted origin after VPN connectivity, isolate its content
+  process/navigation and use a narrow, audited JS bridge. Never expose VPN
+  credentials or privileged actions to JavaScript.
 - PacketTunnel: serial Rust C-ABI calls, bounded buffers, authenticated
   handshake before start completion. iPhone runtime testing remains #53/#58.
 - Split tunnel: no DNS override or public internet redirect. **Full tunnel
-  is currently fail-closed** in both the app and PacketTunnel: a persisted
-  full-mode profile cannot install default routes until a signed iPhone
-  proves safe encrypted UDP underlay and IPv4/IPv6/DNS behavior (#71/#65/#29).
+  remains fail-closed** in both the app and PacketTunnel until signed-device
+  evidence proves safe encrypted UDP underlay and IPv4/IPv6/DNS behavior
+  (#71/#65/#29).
 - Roaming and BoringTun 0.7.1 rekey/liveness require signed device evidence (#57).
 - Apple signing, entitlement validity and protected CI cannot be inferred
   from Linux checks or an unsigned Xcode build (#40/#48).
+- API authentication is separate from WireGuard peer authentication. A VPN
+  connection does not by itself authenticate a user to the home-lab agent.
 
-## Current design decision
+## Current design decisions
+
+- Native-first iOS presentation: Swift + SwiftUI, with focused UIKit
+  interoperability. WKWebView is optional and is not the primary agent UI.
+- Primary onboarding: standard WireGuard configuration QR from the existing
+  home-lab server; legacy custom public-key pairing remains for advanced
+  enrollment/administration.
+- VPN implementation: Swift NetworkExtension + Rust Cloudflare BoringTun;
+  no Go implementation.
+- Agent integration: native Swift OpenAI-compatible API client, streaming and
+  backend-owned conversation/agent state.
+- Initial routing: approved split tunnel only; full tunnel stays fail-closed
+  until its independent device-level security gates pass.
 
 [ADR-0002](ADR-0002-RUST-BORINGTUN.md) is the authoritative backend decision.
 See [BORINGTUN_BUILD](BORINGTUN_BUILD.md) for reproducible native builds,
