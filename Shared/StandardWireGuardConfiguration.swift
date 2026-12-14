@@ -7,12 +7,17 @@ import Glibc
 
 /// A deliberately bounded subset of wg-quick configuration suitable for a single
 /// client profile. It is Foundation-only and never emits secret-bearing errors.
-struct StandardWireGuardConfiguration: Equatable, CustomStringConvertible {
+struct StandardWireGuardConfiguration: Equatable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     static let maximumPayloadBytes = 16 * 1024
     static let maximumLines = 128
     static let maximumPeers = 8
 
-    struct Interface: Equatable {
+    struct Interface: Equatable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+        var description: String { "WireGuardInterface(keyMaterial: <redacted>, addressCount: \(addresses.count), dnsCount: \(dns.count))" }
+        var debugDescription: String { description }
+        var customMirror: Mirror {
+            Mirror(self, children: [("keyMaterial", "<redacted>"), ("addressCount", addresses.count), ("dnsCount", dns.count)])
+        }
         let privateKey: String
         let addresses: [String]
         let dns: [String]
@@ -30,7 +35,12 @@ struct StandardWireGuardConfiguration: Equatable, CustomStringConvertible {
         }
     }
 
-    struct Peer: Equatable {
+    struct Peer: Equatable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+        var description: String { "WireGuardPeer(keyMaterial: <redacted>, allowedIPCount: \(allowedIPs.count), endpoint: \(endpoint.serialized))" }
+        var debugDescription: String { description }
+        var customMirror: Mirror {
+            Mirror(self, children: [("keyMaterial", "<redacted>"), ("allowedIPCount", allowedIPs.count), ("endpoint", endpoint.serialized)])
+        }
         let publicKey: String
         let presharedKey: String?
         let allowedIPs: [String]
