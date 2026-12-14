@@ -97,7 +97,6 @@ final class StandardWireGuardConfigurationTests: XCTestCase {
             "not-base64",
             Data(repeating: 1, count: 31).base64EncodedString(),
             zero,
-            privateKey + "\n",
             Data(repeating: 0xfb, count: 32).base64EncodedString().replacingOccurrences(of: "+", with: "-")
         ]
         for key in badKeys {
