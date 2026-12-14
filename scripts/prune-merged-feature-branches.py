@@ -17,6 +17,7 @@ import urllib.request
 REPOSITORY = "GavinDu/security-agent-ios"
 # Add further branches only in a reviewed PR with exact merge/tree evidence.
 CANDIDATES = (
+    ("fix/prune-native-first-architecture-324", 331),
     ("docs/native-first-agent-architecture", 324),
     ("fix/prune-settlement-ledger-owner-322", 323),
     ("feature/settlement-ledger-owner-check", 322),
