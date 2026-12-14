@@ -36,7 +36,6 @@ final class StandardWireGuardConfigurationTests: XCTestCase {
         XCTAssertFalse(String(reflecting: parsed).contains(privateKey))
         XCTAssertFalse(String(reflecting: parsed.interface).contains(privateKey))
         XCTAssertFalse(String(reflecting: parsed.peers[0]).contains(publicKey))
-        XCTAssertFalse(String(reflecting: parsed).contains(privateKey))
         XCTAssertEqual(try StandardWireGuardConfiguration.parse(parsed.serialized()), parsed)
     }
 
@@ -87,7 +86,7 @@ final class StandardWireGuardConfigurationTests: XCTestCase {
 
         let duplicatePeerKey = configuration().replacingOccurrences(
             of: "PublicKey = \(publicKey)",
-            with: "PublicKey = \(publicKey)\\nPublicKey = \(publicKey)"
+            with: "PublicKey = \(publicKey)\nPublicKey = \(publicKey)"
         )
         XCTAssertThrowsError(try StandardWireGuardConfiguration.parse(duplicatePeerKey))
     }
@@ -99,7 +98,7 @@ final class StandardWireGuardConfigurationTests: XCTestCase {
             "PrivateKey = \(privateKey)",
             configuration().replacingOccurrences(of: "Endpoint =", with: "Unsupported ="),
             configuration().replacingOccurrences(of: "Address =", with: "Address =").replacingOccurrences(of: "DNS = 10.8.0.1", with: "DNS = not-an-ip"),
-            configuration(interface: "[Interface]\\nPrivateKey = \(privateKey)\\nAddress = 10.8.0.2/32\\nTable = off"),
+            configuration(interface: "[Interface]\nPrivateKey = \(privateKey)\nAddress = 10.8.0.2/32\nTable = off"),
             configuration().replacingOccurrences(of: "10.8.0.2/32", with: "１０.８.０.２/３２")
         ] {
             XCTAssertThrowsError(try StandardWireGuardConfiguration.parse(input))
