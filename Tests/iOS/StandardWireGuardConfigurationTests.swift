@@ -98,7 +98,7 @@ final class StandardWireGuardConfigurationTests: XCTestCase {
             Data(repeating: 1, count: 31).base64EncodedString(),
             zero,
             privateKey + "\n",
-            privateKey.replacingOccurrences(of: "+", with: "-")
+            Data(repeating: 0xfb, count: 32).base64EncodedString().replacingOccurrences(of: "+", with: "-")
         ]
         for key in badKeys {
             let input = configuration().replacingOccurrences(of: privateKey, with: key)
