@@ -26,7 +26,9 @@ final class StandardWireGuardConfigurationTests: XCTestCase {
     }
 
     func testParsesIPv4IPv6AndRoundTripsCanonicalConfiguration() throws {
-        let parsed = try StandardWireGuardConfiguration.parse(configuration())
+        let parsed = try StandardWireGuardConfiguration.parse(configuration().replacingOccurrences(
+            of: "PrivateKey = \(privateKey)", with: "PrivateKey = \(privateKey) # imported client key"
+        ))
         XCTAssertEqual(parsed.interface.addresses, ["10.8.0.2/32", "fd86:ea04:1111::2/128"])
         XCTAssertEqual(parsed.interface.dns, ["10.8.0.1", "fd86:ea04:1111::1"])
         XCTAssertEqual(parsed.peers.count, 1)
@@ -34,6 +36,7 @@ final class StandardWireGuardConfigurationTests: XCTestCase {
         XCTAssertFalse(String(reflecting: parsed).contains(privateKey))
         XCTAssertFalse(String(reflecting: parsed.interface).contains(privateKey))
         XCTAssertFalse(String(reflecting: parsed.peers[0]).contains(publicKey))
+        XCTAssertFalse(String(reflecting: parsed).contains(privateKey))
         XCTAssertEqual(try StandardWireGuardConfiguration.parse(parsed.serialized()), parsed)
     }
 
@@ -115,7 +118,8 @@ final class StandardWireGuardConfigurationTests: XCTestCase {
         let defaultRoute = configuration().replacingOccurrences(of: "10.8.0.0/24", with: "0.0.0.0/0")
         let broadPrivateRoute = configuration().replacingOccurrences(of: "10.8.0.0/24", with: "10.0.0.0/8")
         let publicRoute = configuration().replacingOccurrences(of: "10.8.0.0/24", with: "8.8.8.0/24")
-        for input in [invalidAddress, invalidPort, defaultRoute, broadPrivateRoute, publicRoute] {
+        let malformedNumericEndpoint = configuration().replacingOccurrences(of: "home.example.org", with: "999.999.999.999")
+        for input in [invalidAddress, invalidPort, defaultRoute, broadPrivateRoute, publicRoute, malformedNumericEndpoint] {
             XCTAssertThrowsError(try StandardWireGuardConfiguration.parse(input))
         }
     }
