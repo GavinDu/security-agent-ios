@@ -53,7 +53,11 @@ struct StandardWireGuardConfiguration: Equatable, CustomStringConvertible, Custo
 
     /// Intentionally excludes all key material and raw input.
     var description: String {
-        "StandardWireGuardConfiguration(interface: redacted, peers: \(peers.count))"
+        "StandardWireGuardConfiguration(interface: <redacted>, peers: \(peers.count))"
+    }
+    var debugDescription: String { description }
+    var customMirror: Mirror {
+        Mirror(self, children: [("interface", "<redacted>"), ("peerCount", peers.count)])
     }
 
     func serialized() -> String {
@@ -106,7 +110,9 @@ struct StandardWireGuardConfiguration: Equatable, CustomStringConvertible, Custo
 
     static func parse(_ text: String) throws -> StandardWireGuardConfiguration {
         guard text.utf8.count <= maximumPayloadBytes else { throw ParseError.payloadTooLarge }
-        guard text.unicodeScalars.allSatisfy({ $0.value <= 0x7f }) else {
+        guard text.unicodeScalars.allSatisfy({
+            $0.value == 9 || $0.value == 10 || $0.value == 13 || (32...126).contains($0.value)
+        }) else {
             throw ParseError.nonASCIIInput
         }
 
@@ -350,6 +356,9 @@ struct StandardWireGuardConfiguration: Equatable, CustomStringConvertible, Custo
         guard host.utf8.count <= 253, !host.isEmpty else { return false }
         let labels = host.split(separator: ".", omittingEmptySubsequences: false)
         guard !labels.isEmpty else { return false }
+        if labels.count > 1 && labels.allSatisfy({ $0.utf8.allSatisfy { $0 >= 48 && $0 <= 57 } }) {
+            return false
+        }
         return labels.allSatisfy { label in
             guard !label.isEmpty, label.utf8.count <= 63,
                   label.first != "-", label.last != "-" else { return false }
