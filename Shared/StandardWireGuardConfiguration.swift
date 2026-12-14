@@ -16,7 +16,12 @@ struct StandardWireGuardConfiguration: Equatable, CustomStringConvertible, Custo
         var description: String { "WireGuardInterface(keyMaterial: <redacted>, addressCount: \(addresses.count), dnsCount: \(dns.count))" }
         var debugDescription: String { description }
         var customMirror: Mirror {
-            Mirror(self, children: [("keyMaterial", "<redacted>"), ("addressCount", addresses.count), ("dnsCount", dns.count)])
+            let children: [(label: String?, value: Any)] = [
+                ("keyMaterial", "<redacted>"),
+                ("addressCount", addresses.count),
+                ("dnsCount", dns.count)
+            ]
+            return Mirror(self, children: children)
         }
         let privateKey: String
         let addresses: [String]
@@ -39,7 +44,12 @@ struct StandardWireGuardConfiguration: Equatable, CustomStringConvertible, Custo
         var description: String { "WireGuardPeer(keyMaterial: <redacted>, allowedIPCount: \(allowedIPs.count), endpoint: \(endpoint.serialized))" }
         var debugDescription: String { description }
         var customMirror: Mirror {
-            Mirror(self, children: [("keyMaterial", "<redacted>"), ("allowedIPCount", allowedIPs.count), ("endpoint", endpoint.serialized)])
+            let children: [(label: String?, value: Any)] = [
+                ("keyMaterial", "<redacted>"),
+                ("allowedIPCount", allowedIPs.count),
+                ("endpoint", endpoint.serialized)
+            ]
+            return Mirror(self, children: children)
         }
         let publicKey: String
         let presharedKey: String?
@@ -57,7 +67,11 @@ struct StandardWireGuardConfiguration: Equatable, CustomStringConvertible, Custo
     }
     var debugDescription: String { description }
     var customMirror: Mirror {
-        Mirror(self, children: [("interface", "<redacted>"), ("peerCount", peers.count)])
+        let children: [(label: String?, value: Any)] = [
+            ("interface", "<redacted>"),
+            ("peerCount", peers.count)
+        ]
+        return Mirror(self, children: children)
     }
 
     func serialized() -> String {
