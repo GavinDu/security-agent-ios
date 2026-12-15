@@ -139,7 +139,12 @@ struct StandardWireGuardConfiguration: Equatable, CustomStringConvertible, Custo
         var peerValues: [[String: String]] = []
 
         for rawLine in lines {
-            let line = rawLine.trimmingCharacters(in: CharacterSet(charactersIn: " \t\r"))
+            var line = rawLine.trimmingCharacters(in: CharacterSet(charactersIn: " \t\r"))
+            // Strip wg-quick inline comments only when # follows whitespace.
+            if let marker = line.firstIndex(of: "#"), marker > line.startIndex,
+               line[line.index(before: marker)].isWhitespace {
+                line = String(line[..<marker]).trimmingCharacters(in: CharacterSet(charactersIn: " \t\r"))
+            }
             if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") { continue }
 
             if line.hasPrefix("[") || line.hasSuffix("]") {
