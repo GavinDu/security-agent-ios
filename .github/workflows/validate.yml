@@ -80,6 +80,11 @@ jobs:
             Shared/WireGuardReadProtocolPolicy.swift \
             Tests/build/wireguard_read_protocol_smoke.swift
           "$RUNNER_TEMP/packet-protocol-family-tests"
+          # Parse standard WireGuard QR profiles using the same Foundation-only production parser.
+          swiftc -swift-version 5 -o "$RUNNER_TEMP/standard-wireguard-configuration-tests" \
+            Shared/StandardWireGuardConfiguration.swift \
+            Tests/build/standard_wireguard_configuration_smoke.swift
+          "$RUNNER_TEMP/standard-wireguard-configuration-tests"
           # Compile and execute production WebKit resource allowlist generator.
           swiftc -swift-version 5 -o "$RUNNER_TEMP/chat-resource-policy-tests" \
             ios/AgentApp/Chat/AgentChatResourcePolicy.swift \
