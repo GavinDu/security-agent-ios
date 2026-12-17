@@ -17,6 +17,8 @@ import urllib.request
 REPOSITORY = "GavinDu/security-agent-ios"
 # Add further branches only in a reviewed PR with exact merge/tree evidence.
 CANDIDATES = (
+    ("chore/prune-merged-qr-parser-332", 333),
+    ("feat/standard-wireguard-qr-parser-326", 332),
     ("fix/prune-native-first-architecture-324", 331),
     ("docs/native-first-agent-architecture", 324),
     ("fix/prune-settlement-ledger-owner-322", 323),
