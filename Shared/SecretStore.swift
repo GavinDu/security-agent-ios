@@ -1562,11 +1562,13 @@ enum SharedKeychain {
     /// Persist an imported secret as an immutable generation-scoped Keychain
     /// item. This only stages a credential; it does not activate a profile or
     /// authorize PacketTunnel startup. Activation belongs to #340.
-    static func storeImportedCredential(privateKey: Data, binding: ImportedCredentialBinding) throws {
+    static func storeImportedCredential(privateKey: Data, preSharedKey: Data?, serverPublicKey: String,
+                                        binding: ImportedCredentialBinding) throws {
         let lease = try acquireCredentialMutationLease()
         defer { withExtendedLifetime(lease) {} }
         try requireCredentialStartupClear()
-        let record = try ImportedCredentialRecordPolicy.make(privateKey: privateKey, binding: binding)
+        let record = try ImportedCredentialRecordPolicy.make(privateKey: privateKey, preSharedKey: preSharedKey,
+            serverPublicKey: serverPublicKey, binding: binding)
         let bytes = try ImportedCredentialRecordPolicy.encode(record)
         let account = importedCredentialAccountPrefix + binding.generationID.uuidString.lowercased()
         var q = try query(account)
@@ -1578,7 +1580,8 @@ enum SharedKeychain {
             return
         case errSecDuplicateItem:
             guard let existing = try readImportedCredentialRecord(account: account),
-                  try ImportedCredentialRecordPolicy.decode(existing, binding: binding) == privateKey else {
+                  try ImportedCredentialRecordPolicy.decode(existing, serverPublicKey: serverPublicKey,
+                    binding: binding).privateKey == privateKey else {
                 throw KeychainError.invalidSecret
             }
         case let status:
@@ -1588,13 +1591,14 @@ enum SharedKeychain {
 
     /// Exact-generation read for the future typed PacketTunnel resolver.
     /// No fallback to the legacy iphone.privateKey or PSK accounts exists.
-    static func importedCredential(privateKeyFor binding: ImportedCredentialBinding) throws -> Data {
+    static func importedCredential(privateKeyFor binding: ImportedCredentialBinding,
+                                   serverPublicKey: String) throws -> (privateKey: Data, preSharedKey: Data?) {
         let account = importedCredentialAccountPrefix + binding.generationID.uuidString.lowercased()
         guard let bytes = try readImportedCredentialRecord(account: account) else {
             throw KeychainError.missingSecret
         }
         do {
-            return try ImportedCredentialRecordPolicy.decode(bytes, binding: binding)
+            return try ImportedCredentialRecordPolicy.decode(bytes, serverPublicKey: serverPublicKey, binding: binding)
         } catch {
             throw KeychainError.invalidSecret
         }
