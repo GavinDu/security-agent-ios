@@ -150,9 +150,14 @@ final class BoringTunTransport {
             }
             try SharedKeychain.requireCredentialStartupClear()
             let credential: ResolvedTunnelCredential
-            switch profile.nativeBindingVersion {
-            case NativeProfileBindingPolicy.requiredVersion,
-                 NativeProfileBindingPolicy.pskRequiredVersion:
+            guard let source = TunnelCredentialSourcePolicy.source(
+                profileVersion: profile.nativeBindingVersion,
+                hasImportedBinding: profile.importedCredentialBinding != nil
+            ) else {
+                throw AgentConfigurationError.nativeProfileMismatch
+            }
+            switch source {
+            case .legacy:
                 // Preserve the deployed V2/V3 advanced identity and PSK path.
                 guard profile.importedCredentialBinding == nil else {
                     throw AgentConfigurationError.nativeProfileMismatch
@@ -163,7 +168,7 @@ final class BoringTunTransport {
                     requirement: profile.requiredPSK
                 )
                 credential = .legacy(privateKey: privateKey, preSharedKey: preSharedKey)
-            case NativeProfileBindingPolicy.importedCredentialVersion:
+            case .imported:
                 // V5 selects exactly one generation. There is deliberately no
                 // legacy identity/PSK probe or fallback if this read fails.
                 guard let binding = profile.importedCredentialBinding,
