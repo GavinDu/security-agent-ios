@@ -32,7 +32,7 @@ enum NativeProfileBindingPolicy {
     // not authorize start until a durable authenticated activation exists.
     static func allowsStart(metadata: [String: Any]?, profileDigest: String?,
                             expectedVersion: Int = requiredVersion) -> Bool {
-        guard expectedVersion == requiredVersion || expectedVersion == pskRequiredVersion,
+        guard expectedVersion == requiredVersion || expectedVersion == pskRequiredVersion || expectedVersion == importedCredentialVersion,
               let metadata,
               let version = metadata[versionField] as? Int,
               version == expectedVersion,

@@ -96,6 +96,24 @@ struct ImportedCredentialBinding: Codable, Equatable, Sendable {
     }
 }
 
+/// Pure source-selection gate. Keychain presence is never an input: the
+/// authenticated public profile version and its explicit binding decide
+/// which credential namespace may be read.
+enum TunnelCredentialSourcePolicy {
+    enum Source: Equatable { case legacy, imported }
+
+    static func source(profileVersion: Int, hasImportedBinding: Bool) -> Source? {
+        switch profileVersion {
+        case NativeProfileBindingPolicy.requiredVersion, NativeProfileBindingPolicy.pskRequiredVersion:
+            return hasImportedBinding ? nil : .legacy
+        case NativeProfileBindingPolicy.importedCredentialVersion:
+            return hasImportedBinding ? .imported : nil
+        default:
+            return nil
+        }
+    }
+}
+
 struct ServerProfile: Codable, Equatable {
     let publicKey: String
     let endpoint: String

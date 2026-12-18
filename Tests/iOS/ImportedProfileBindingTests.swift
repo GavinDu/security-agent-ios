@@ -82,16 +82,62 @@ final class ImportedProfileBindingTests: XCTestCase {
         XCTAssertThrowsError(try reusedServerKey.validated())
     }
 
-    func testV5MetadataIsRecognizedButCannotAuthorizeTunnelStartYet() throws {
+    func testCredentialSourceSelectionIsExplicitAndNeverPresenceBasedFallback() {
+        XCTAssertEqual(
+            TunnelCredentialSourcePolicy.source(
+                profileVersion: NativeProfileBindingPolicy.requiredVersion,
+                hasImportedBinding: false
+            ), .legacy
+        )
+        XCTAssertEqual(
+            TunnelCredentialSourcePolicy.source(
+                profileVersion: NativeProfileBindingPolicy.pskRequiredVersion,
+                hasImportedBinding: false
+            ), .legacy
+        )
+        XCTAssertEqual(
+            TunnelCredentialSourcePolicy.source(
+                profileVersion: NativeProfileBindingPolicy.importedCredentialVersion,
+                hasImportedBinding: true
+            ), .imported
+        )
+        XCTAssertNil(TunnelCredentialSourcePolicy.source(
+            profileVersion: NativeProfileBindingPolicy.importedCredentialVersion,
+            hasImportedBinding: false
+        ))
+        XCTAssertNil(TunnelCredentialSourcePolicy.source(
+            profileVersion: NativeProfileBindingPolicy.requiredVersion,
+            hasImportedBinding: true
+        ))
+        XCTAssertNil(TunnelCredentialSourcePolicy.source(
+            profileVersion: NativeProfileBindingPolicy.addressBoundVersion,
+            hasImportedBinding: false
+        ))
+        XCTAssertNil(TunnelCredentialSourcePolicy.source(
+            profileVersion: 99, hasImportedBinding: true
+        ))
+    }
+
+    func testV5MetadataAuthorizesOnlyExactV5DigestBinding() throws {
         let digest = try profile().publicProfileDigest()
         let metadata = NativeProfileBindingPolicy.metadata(
             for: digest, version: NativeProfileBindingPolicy.importedCredentialVersion
         )
         XCTAssertTrue(NativeProfileBindingPolicy.requiresImportedCredential(metadata: metadata))
-        XCTAssertFalse(NativeProfileBindingPolicy.allowsStart(
+        XCTAssertTrue(NativeProfileBindingPolicy.allowsStart(
             metadata: metadata,
             profileDigest: digest,
             expectedVersion: NativeProfileBindingPolicy.importedCredentialVersion
+        ))
+        XCTAssertFalse(NativeProfileBindingPolicy.allowsStart(
+            metadata: metadata,
+            profileDigest: digest,
+            expectedVersion: NativeProfileBindingPolicy.addressBoundVersion
+        ))
+        XCTAssertFalse(NativeProfileBindingPolicy.allowsStart(
+            metadata: metadata,
+            profileDigest: digest,
+            expectedVersion: 99
         ))
     }
 }

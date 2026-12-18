@@ -2,6 +2,25 @@ import Foundation
 import Network
 import NetworkExtension
 
+/// Typed provenance prevents imported V5 credentials from falling through to
+/// the advanced legacy identity/PSK accounts.
+private enum ResolvedTunnelCredential {
+    case legacy(privateKey: Data, preSharedKey: Data?)
+    case imported(privateKey: Data, preSharedKey: Data?)
+
+    var privateKey: Data {
+        switch self {
+        case .legacy(let key, _),  .imported(let key, _): return key
+        }
+    }
+
+    var preSharedKey: Data? {
+        switch self {
+        case .legacy(_, let key),  .imported(_, let key): return key
+        }
+    }
+}
+
 /// Extension-only WireGuard transport. BoringTun provides the WireGuard
 /// protocol codec; this class owns Apple packetFlow, routing, and UDP I/O.
 /// All engine operations and lifecycle transitions run on one serial queue.
@@ -130,14 +149,49 @@ final class BoringTunTransport {
                 throw AgentConfigurationError.unsafeUnderlayEndpoint
             }
             try SharedKeychain.requireCredentialStartupClear()
-            let secret = try SharedKeychain.existingIdentity()
-            let psk = try SharedKeychain.boundPreSharedKey(
-                serverPublicKey: profile.publicKey, clientPrivateKey: secret,
-                requirement: profile.requiredPSK
-            )
+            let credential: ResolvedTunnelCredential
+            guard let source = TunnelCredentialSourcePolicy.source(
+                profileVersion: profile.nativeBindingVersion,
+                hasImportedBinding: profile.importedCredentialBinding != nil
+            ) else {
+                throw AgentConfigurationError.nativeProfileMismatch
+            }
+            switch source {
+            case .legacy:
+                // Preserve the deployed V2/V3 advanced identity and PSK path.
+                guard profile.importedCredentialBinding == nil else {
+                    throw AgentConfigurationError.nativeProfileMismatch
+                }
+                let privateKey = try SharedKeychain.existingIdentity()
+                let preSharedKey = try SharedKeychain.boundPreSharedKey(
+                    serverPublicKey: profile.publicKey, clientPrivateKey: privateKey,
+                    requirement: profile.requiredPSK
+                )
+                credential = .legacy(privateKey: privateKey, preSharedKey: preSharedKey)
+            case .imported:
+                // V5 selects exactly one generation. There is deliberately no
+                // legacy identity/PSK probe or fallback if this read fails.
+                guard let binding = profile.importedCredentialBinding,
+                      binding.isValid(),
+                      binding.clientPublicKey != profile.publicKey else {
+                    throw AgentConfigurationError.nativeProfileMismatch
+                }
+                let imported = try SharedKeychain.importedCredential(
+                    privateKeyFor: binding, serverPublicKey: profile.publicKey
+                )
+                credential = .imported(
+                    privateKey: imported.privateKey,
+                    preSharedKey: imported.preSharedKey
+                )
+            default:
+                // V4 enrollment and unknown versions remain fail-closed.
+                throw AgentConfigurationError.nativeProfileMismatch
+            }
             try SharedKeychain.requireCredentialStartupClear()
             codec = try BoringTunCodec(
-                privateKey: secret, serverKey: profile.publicKey, presharedKey: psk
+                privateKey: credential.privateKey,
+                serverKey: profile.publicKey,
+                presharedKey: credential.preSharedKey
             )
             // Force a typed numeric endpoint; never fall back to a DNS
             // .name host even if future resolver normalization changes.
