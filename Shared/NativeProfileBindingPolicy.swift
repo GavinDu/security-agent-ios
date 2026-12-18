@@ -8,6 +8,7 @@ enum NativeProfileBindingPolicy {
     static let requiredVersion = 2
     static let pskRequiredVersion = 3
     static let addressBoundVersion = 4
+    static let importedCredentialVersion = 5
     private static let digestField = "publicProfileDigest"
     private static let versionField = "profileVersion"
 
@@ -21,6 +22,10 @@ enum NativeProfileBindingPolicy {
 
     static func requiresAddressBinding(metadata: [String: Any]?) -> Bool {
         metadata?[versionField] as? Int == addressBoundVersion
+    }
+
+    static func requiresImportedCredential(metadata: [String: Any]?) -> Bool {
+        metadata?[versionField] as? Int == importedCredentialVersion
     }
 
     // V4 metadata/digest may be constructed for proposal/testing but must
