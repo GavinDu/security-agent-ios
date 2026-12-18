@@ -1563,7 +1563,8 @@ enum SharedKeychain {
     /// item. This only stages a credential; it does not activate a profile or
     /// authorize PacketTunnel startup. Activation belongs to #340.
     static func storeImportedCredential(privateKey: Data, preSharedKey: Data?, serverPublicKey: String,
-                                        binding: ImportedCredentialBinding) throws {
+                                        binding: ImportedCredentialBinding,
+                                        keychain: ImportedCredentialKeychainAdapter = SystemImportedCredentialKeychainAdapter()) throws {
         let lease = try acquireCredentialMutationLease()
         defer { withExtendedLifetime(lease) {} }
         try requireCredentialStartupClear()
@@ -1571,15 +1572,12 @@ enum SharedKeychain {
             serverPublicKey: serverPublicKey, binding: binding)
         let bytes = try ImportedCredentialRecordPolicy.encode(record)
         let account = importedCredentialAccountPrefix + binding.generationID.uuidString.lowercased()
-        var q = try query(account)
-        q[kSecValueData as String] = bytes
-        q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        q[kSecAttrSynchronizable as String] = false
-        switch SecItemAdd(q as CFDictionary, nil) {
+        let q = ImportedCredentialKeychainItemPolicy.attributes(baseQuery: try query(account), bytes: bytes)
+        switch keychain.add(q) {
         case errSecSuccess:
             return
         case errSecDuplicateItem:
-            guard let existing = try readImportedCredentialRecord(account: account),
+            guard let existing = try readImportedCredentialRecord(account: account, keychain: keychain),
                   try ImportedCredentialRecordPolicy.decode(existing, serverPublicKey: serverPublicKey,
                     binding: binding).privateKey == privateKey else {
                 throw KeychainError.invalidSecret
@@ -1592,9 +1590,10 @@ enum SharedKeychain {
     /// Exact-generation read for the future typed PacketTunnel resolver.
     /// No fallback to the legacy iphone.privateKey or PSK accounts exists.
     static func importedCredential(privateKeyFor binding: ImportedCredentialBinding,
-                                   serverPublicKey: String) throws -> (privateKey: Data, preSharedKey: Data?) {
+                                   serverPublicKey: String,
+                                   keychain: ImportedCredentialKeychainAdapter = SystemImportedCredentialKeychainAdapter()) throws -> (privateKey: Data, preSharedKey: Data?) {
         let account = importedCredentialAccountPrefix + binding.generationID.uuidString.lowercased()
-        guard let bytes = try readImportedCredentialRecord(account: account) else {
+        guard let bytes = try readImportedCredentialRecord(account: account, keychain: keychain) else {
             throw KeychainError.missingSecret
         }
         do {
@@ -1604,16 +1603,13 @@ enum SharedKeychain {
         }
     }
 
-    private static func readImportedCredentialRecord(account: String) throws -> Data? {
-        var q = try query(account)
-        q[kSecAttrSynchronizable as String] = false
-        q[kSecReturnData as String] = true
-        q[kSecMatchLimit as String] = kSecMatchLimitOne
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(q as CFDictionary, &item)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let bytes = item as? Data else {
-            if status != errSecSuccess { throw KeychainError.osStatus(status) }
+    private static func readImportedCredentialRecord(account: String,
+                                                          keychain: ImportedCredentialKeychainAdapter) throws -> Data? {
+        let q = ImportedCredentialKeychainItemPolicy.readQuery(baseQuery: try query(account))
+        let result = keychain.read(q)
+        if result.status == errSecItemNotFound { return nil }
+        guard result.status == errSecSuccess, let bytes = result.data else {
+            if result.status != errSecSuccess { throw KeychainError.osStatus(result.status) }
             throw KeychainError.invalidSecret
         }
         return bytes
