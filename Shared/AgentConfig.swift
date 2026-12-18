@@ -88,6 +88,7 @@ struct ImportedCredentialBinding: Codable, Equatable, Sendable {
     static let source = "standardWireGuardImport"
     let generationID: UUID
     let clientPublicKey: String
+    var hasPreSharedKey: Bool = false
 
     func isValid() -> Bool {
         generationID.uuidString != "00000000-0000-0000-0000-000000000000" &&
@@ -187,6 +188,7 @@ struct ServerProfile: Codable, Equatable {
         let generationID: UUID
         let publicKey: String
         let clientPublicKey: String
+        let hasPreSharedKey: Bool
         let endpoint: String
         let routeMode: String
         let onDemand: Bool
@@ -211,7 +213,7 @@ struct ServerProfile: Codable, Equatable {
                 source: ImportedCredentialBinding.source,
                 generationID: imported.generationID,
                 publicKey: canonical.publicKey, clientPublicKey: imported.clientPublicKey,
-                endpoint: canonical.endpoint, routeMode: canonical.routeMode.rawValue,
+                hasPreSharedKey: imported.hasPreSharedKey, endpoint: canonical.endpoint, routeMode: canonical.routeMode.rawValue,
                 onDemand: canonical.onDemand))
         } else if let enrollmentAddress = canonical.enrollmentAddress {
             bytes = try encoder.encode(BoundPublicProfileV4(

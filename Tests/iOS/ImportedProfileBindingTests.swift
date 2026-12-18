@@ -7,11 +7,13 @@ final class ImportedProfileBindingTests: XCTestCase {
     private let clientKey = Data(repeating: 0x2b, count: 32).base64EncodedString()
     private let generation = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
 
-    private func profile(generationID: UUID? = nil, clientPublicKey: String? = nil) -> ServerProfile {
+    private func profile(generationID: UUID? = nil, clientPublicKey: String? = nil,
+                 hasPreSharedKey: Bool = false) -> ServerProfile {
         var value = ServerProfile(publicKey: serverKey, endpoint: "home.example.org:51820")
         value.importedCredentialBinding = ImportedCredentialBinding(
             generationID: generationID ?? generation,
-            clientPublicKey: clientPublicKey ?? self.clientKey
+            clientPublicKey: clientPublicKey ?? self.clientKey,
+            hasPreSharedKey: hasPreSharedKey
         )
         return value
     }
@@ -21,7 +23,7 @@ final class ImportedProfileBindingTests: XCTestCase {
         let digest = try original.publicProfileDigest()
         XCTAssertEqual(digest, try profile().publicProfileDigest())
         XCTAssertEqual(Data(base64Encoded: digest)?.count, 32)
-        XCTAssertEqual(digest, "L6gCXMJtnjsUFVTNj7sLW51Mm2i99TqFDW9k/mYkczk=")
+        XCTAssertEqual(digest, "esyB62FjkA3PtuzASa2G//LJx8o91A5sR63pRtGQBKw=")
         XCTAssertEqual(original.nativeBindingVersion, NativeProfileBindingPolicy.importedCredentialVersion)
 
         let changedGeneration = try profile(
@@ -39,6 +41,7 @@ final class ImportedProfileBindingTests: XCTestCase {
         XCTAssertNotEqual(digest, changedGeneration)
         XCTAssertNotEqual(digest, changedClient)
         XCTAssertNotEqual(digest, try changedEndpoint.publicProfileDigest())
+        XCTAssertNotEqual(digest, try profile(hasPreSharedKey: true).publicProfileDigest())
     }
 
     func testV5BindingIsPublicOnlyAndCannotBeMixedWithAdvancedEnrollmentOrPSK() throws {

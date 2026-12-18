@@ -22,6 +22,7 @@ enum SharedKeychain {
     private static let enrollmentNativeDispatchAccount = "wireguard.enrollment.native-dispatch.v1"
     private static let enrollmentPublicCommitAccount = "wireguard.enrollment.public-commit.v1"
     private static let enrollmentTerminalObservationAccount = "wireguard.enrollment.terminal-observation.v1"
+    private static let importedCredentialAccountPrefix = "wireguard.imported-credential.v1."
 
     enum KeychainError: LocalizedError {
         case missingAccessGroup
@@ -1557,4 +1558,68 @@ enum SharedKeychain {
 
     // PSKs must be provisioned to BOTH ends over an authenticated channel.
     // The QR handshake does not invent an unmatched PSK automatically.
+
+    /// Persist an imported secret as an immutable generation-scoped Keychain
+    /// item. This only stages a credential; it does not activate a profile or
+    /// authorize PacketTunnel startup. Activation belongs to #340.
+    static func storeImportedCredential(privateKey: Data, preSharedKey: Data?, serverPublicKey: String,
+                                        binding: ImportedCredentialBinding,
+                                        keychain: ImportedCredentialKeychainAdapter = SystemImportedCredentialKeychainAdapter()) throws {
+        let lease = try acquireCredentialMutationLease()
+        defer { withExtendedLifetime(lease) {} }
+        try Task.checkCancellation()
+        try requireCredentialStartupClear()
+        let record = try ImportedCredentialRecordPolicy.make(privateKey: privateKey, preSharedKey: preSharedKey,
+            serverPublicKey: serverPublicKey, binding: binding)
+        let bytes = try ImportedCredentialRecordPolicy.encode(record)
+        let account = importedCredentialAccountPrefix + binding.generationID.uuidString.lowercased()
+        let q = ImportedCredentialKeychainItemPolicy.attributes(baseQuery: try query(account), bytes: bytes)
+        let status = keychain.add(q)
+        guard status == errSecSuccess || status == errSecDuplicateItem else {
+            throw KeychainError.osStatus(status)
+        }
+        // Both a fresh insert and duplicate replay require exact persisted
+        // readback. A partial/corrupt winner is quarantined by refusal; never
+        // repair it with an update or delete.
+        guard let existing = try readImportedCredentialRecord(account: account, keychain: keychain) else {
+            throw KeychainError.invalidSecret
+        }
+        let recovered = try ImportedCredentialRecordPolicy.decode(
+            existing, serverPublicKey: serverPublicKey, binding: binding
+        )
+        guard recovered.privateKey == privateKey, recovered.preSharedKey == preSharedKey else {
+            throw KeychainError.invalidSecret
+        }
+        try Task.checkCancellation()
+        try requireCredentialStartupClear()
+    }
+
+    /// Exact-generation read for the future typed PacketTunnel resolver.
+    /// No fallback to the legacy iphone.privateKey or PSK accounts exists.
+    static func importedCredential(privateKeyFor binding: ImportedCredentialBinding,
+                                   serverPublicKey: String,
+                                   keychain: ImportedCredentialKeychainAdapter = SystemImportedCredentialKeychainAdapter()) throws -> (privateKey: Data, preSharedKey: Data?) {
+        let account = importedCredentialAccountPrefix + binding.generationID.uuidString.lowercased()
+        guard let bytes = try readImportedCredentialRecord(account: account, keychain: keychain) else {
+            throw KeychainError.missingSecret
+        }
+        do {
+            return try ImportedCredentialRecordPolicy.decode(bytes, serverPublicKey: serverPublicKey, binding: binding)
+        } catch {
+            throw KeychainError.invalidSecret
+        }
+    }
+
+    private static func readImportedCredentialRecord(account: String,
+                                                          keychain: ImportedCredentialKeychainAdapter) throws -> Data? {
+        let q = ImportedCredentialKeychainItemPolicy.readQuery(baseQuery: try query(account))
+        let result = keychain.read(q)
+        if result.status == errSecItemNotFound { return nil }
+        guard result.status == errSecSuccess, let bytes = result.data else {
+            if result.status != errSecSuccess { throw KeychainError.osStatus(result.status) }
+            throw KeychainError.invalidSecret
+        }
+        return bytes
+    }
+
 }
