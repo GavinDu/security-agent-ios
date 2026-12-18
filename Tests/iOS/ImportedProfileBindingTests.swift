@@ -21,6 +21,7 @@ final class ImportedProfileBindingTests: XCTestCase {
         let digest = try original.publicProfileDigest()
         XCTAssertEqual(digest, try profile().publicProfileDigest())
         XCTAssertEqual(Data(base64Encoded: digest)?.count, 32)
+        XCTAssertEqual(digest, "L6gCXMJtnjsUFVTNj7sLW51Mm2i99TqFDW9k/mYkczk=")
         XCTAssertEqual(original.nativeBindingVersion, NativeProfileBindingPolicy.importedCredentialVersion)
 
         let changedGeneration = try profile(
