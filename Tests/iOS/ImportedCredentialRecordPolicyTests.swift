@@ -21,24 +21,36 @@ final class ImportedCredentialRecordPolicyTests: XCTestCase {
 
     func testRecordRoundTripsOnlyForExactGenerationAndDerivedPublicKey() throws {
         let expected = try binding()
-        let record = try ImportedCredentialRecordPolicy.make(privateKey: privateKey, preSharedKey: nil,
-            serverPublicKey: serverPublicKey, binding: expected)
+        let record = try ImportedCredentialRecordPolicy.make(
+            privateKey: privateKey, preSharedKey: nil, serverPublicKey: serverPublicKey, binding: expected
+        )
         XCTAssertEqual(record.source, ImportedCredentialBinding.source)
         XCTAssertEqual(record.generationID, generation)
-        XCTAssertEqual(try ImportedCredentialRecordPolicy.validate(record, serverPublicKey: serverPublicKey, binding: expected), privateKey)
+        XCTAssertEqual(
+            try ImportedCredentialRecordPolicy.validate(record, serverPublicKey: serverPublicKey, binding: expected).privateKey,
+            privateKey
+        )
 
         let bytes = try ImportedCredentialRecordPolicy.encode(record)
-        XCTAssertEqual(try ImportedCredentialRecordPolicy.decode(bytes, serverPublicKey: serverPublicKey, binding: expected), privateKey)
+        XCTAssertEqual(
+            try ImportedCredentialRecordPolicy.decode(bytes, serverPublicKey: serverPublicKey, binding: expected).privateKey,
+            privateKey
+        )
         let encoded = String(decoding: bytes, as: UTF8.self)
         XCTAssertFalse(encoded.contains("iphone.privateKey"))
         XCTAssertFalse(encoded.contains("wireguard.preSharedKey"))
     }
 
-    func testWrongGenerationAndWrongPublicKeyReject() throws {
+    func testWrongGenerationServerAndClientBindingsReject() throws {
         let expected = try binding()
-        let record = try ImportedCredentialRecordPolicy.make(privateKey: privateKey, binding: expected)
+        let record = try ImportedCredentialRecordPolicy.make(
+            privateKey: privateKey, preSharedKey: nil, serverPublicKey: serverPublicKey, binding: expected
+        )
         XCTAssertThrowsError(try ImportedCredentialRecordPolicy.validate(
             record, serverPublicKey: serverPublicKey, binding: try binding(generationID: UUID())
+        ))
+        XCTAssertThrowsError(try ImportedCredentialRecordPolicy.validate(
+            record, serverPublicKey: Data(repeating: 0x23, count: 32).base64EncodedString(), binding: expected
         ))
 
         let otherPrivate = Data(repeating: 0x32, count: 32)
@@ -51,40 +63,62 @@ final class ImportedCredentialRecordPolicyTests: XCTestCase {
     func testMalformedAndZeroPrivateKeysReject() throws {
         let expected = try binding()
         XCTAssertThrowsError(try ImportedCredentialRecordPolicy.make(
-            privateKey: Data(repeating: 0, count: 32), binding: expected
+            privateKey: Data(repeating: 0, count: 32), preSharedKey: nil,
+            serverPublicKey: serverPublicKey, binding: expected
         ))
         XCTAssertThrowsError(try ImportedCredentialRecordPolicy.make(
-            privateKey: Data(repeating: 0x01, count: 31), binding: expected
+            privateKey: Data(repeating: 0x01, count: 31), preSharedKey: nil,
+            serverPublicKey: serverPublicKey, binding: expected
         ))
-        XCTAssertThrowsError(try ImportedCredentialRecordPolicy.decode(Data("{}".utf8), binding: expected))
+        XCTAssertThrowsError(try ImportedCredentialRecordPolicy.decode(
+            Data("{}".utf8), serverPublicKey: serverPublicKey, binding: expected
+        ))
     }
 
     func testOptionalPSKIsStoredAtomicallyAndBoundByPublicPresenceMarker() throws {
         let withPSK = try binding(hasPreSharedKey: true)
-        let record = try ImportedCredentialRecordPolicy.make(privateKey: privateKey,
-            preSharedKey: preSharedKey, serverPublicKey: serverPublicKey, binding: withPSK)
+        let record = try ImportedCredentialRecordPolicy.make(
+            privateKey: privateKey, preSharedKey: preSharedKey,
+            serverPublicKey: serverPublicKey, binding: withPSK
+        )
         let bytes = try ImportedCredentialRecordPolicy.encode(record)
-        let decoded = try ImportedCredentialRecordPolicy.decode(bytes,
-            serverPublicKey: serverPublicKey, binding: withPSK)
+        let decoded = try ImportedCredentialRecordPolicy.decode(
+            bytes, serverPublicKey: serverPublicKey, binding: withPSK
+        )
         XCTAssertEqual(decoded.privateKey, privateKey)
         XCTAssertEqual(decoded.preSharedKey, preSharedKey)
 
-        XCTAssertThrowsError(try ImportedCredentialRecordPolicy.make(privateKey: privateKey,
-            preSharedKey: preSharedKey, serverPublicKey: serverPublicKey, binding: try binding()))
-        XCTAssertThrowsError(try ImportedCredentialRecordPolicy.make(privateKey: privateKey,
-            preSharedKey: nil, serverPublicKey: serverPublicKey, binding: withPSK))
+        XCTAssertThrowsError(try ImportedCredentialRecordPolicy.make(
+            privateKey: privateKey, preSharedKey: preSharedKey,
+            serverPublicKey: serverPublicKey, binding: try binding()
+        ))
+        XCTAssertThrowsError(try ImportedCredentialRecordPolicy.make(
+            privateKey: privateKey, preSharedKey: nil,
+            serverPublicKey: serverPublicKey, binding: withPSK
+        ))
     }
 
-    func testTamperedStoredPrivateKeyCannotBeReturned() throws {
-        let expected = try binding()
-        let record = try ImportedCredentialRecordPolicy.make(privateKey: privateKey, binding: expected)
-        let tampered = ImportedCredentialSecretRecord(
-            source: record.source,
-            generationID: record.generationID,
-            clientPublicKey: record.clientPublicKey,
-            privateKey: Data(repeating: 0x32, count: 32),
-            preSharedKey: nil
+    func testTamperedStoredPrivateKeyOrPSKCannotBeReturned() throws {
+        let expected = try binding(hasPreSharedKey: true)
+        let record = try ImportedCredentialRecordPolicy.make(
+            privateKey: privateKey, preSharedKey: preSharedKey,
+            serverPublicKey: serverPublicKey, binding: expected
         )
-        XCTAssertThrowsError(try ImportedCredentialRecordPolicy.validate(tampered, serverPublicKey: serverPublicKey, binding: expected))
+        let tamperedPrivate = ImportedCredentialSecretRecord(
+            source: record.source, generationID: record.generationID,
+            serverPublicKey: record.serverPublicKey, clientPublicKey: record.clientPublicKey,
+            privateKey: Data(repeating: 0x32, count: 32), preSharedKey: record.preSharedKey
+        )
+        let tamperedPSK = ImportedCredentialSecretRecord(
+            source: record.source, generationID: record.generationID,
+            serverPublicKey: record.serverPublicKey, clientPublicKey: record.clientPublicKey,
+            privateKey: record.privateKey, preSharedKey: Data(repeating: 0, count: 32)
+        )
+        XCTAssertThrowsError(try ImportedCredentialRecordPolicy.validate(
+            tamperedPrivate, serverPublicKey: serverPublicKey, binding: expected
+        ))
+        XCTAssertThrowsError(try ImportedCredentialRecordPolicy.validate(
+            tamperedPSK, serverPublicKey: serverPublicKey, binding: expected
+        ))
     }
 }
