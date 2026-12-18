@@ -17,6 +17,8 @@ import urllib.request
 REPOSITORY = "GavinDu/security-agent-ios"
 # Add further branches only in a reviewed PR with exact merge/tree evidence.
 CANDIDATES = (
+    ("feat/imported-profile-v5-binding-337", 342),
+    ("chore/prune-merged-v5-binding-342", 344),
     ("feat/qr-import-compatibility-policy-327", 334),
     ("feat/qr-import-keychain-transaction-327", 335),
     ("chore/prune-merged-qr-parser-332", 333),
