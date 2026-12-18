@@ -82,6 +82,19 @@ struct EnrollmentAddressBinding: Codable, Equatable, Sendable {
     }
 }
 
+/// Non-secret public binding for a standard WireGuard import. The UUID selects
+/// one immutable Keychain generation; it is not itself authorization to read it.
+struct ImportedCredentialBinding: Codable, Equatable, Sendable {
+    static let source = "standardWireGuardImport"
+    let generationID: UUID
+    let clientPublicKey: String
+
+    func isValid() -> Bool {
+        generationID.uuidString != "00000000-0000-0000-0000-000000000000" &&
+            CanonicalWireGuardPublicKeyPolicy.accepts(clientPublicKey)
+    }
+}
+
 struct ServerProfile: Codable, Equatable {
     let publicKey: String
     let endpoint: String
@@ -90,8 +103,12 @@ struct ServerProfile: Codable, Equatable {
     // Public transaction identity only; never a PSK or a secret digest.
     var requiredPSK: PeerPSKRequirement? = nil
     var enrollmentAddress: EnrollmentAddressBinding? = nil
+    // Public selector for a separate device-only imported Keychain generation.
+    // It contains no secret and is inert until PacketTunnel implements V5 resolution.
+    var importedCredentialBinding: ImportedCredentialBinding? = nil
 
     var nativeBindingVersion: Int {
+        if importedCredentialBinding != nil { return NativeProfileBindingPolicy.importedCredentialVersion }
         if enrollmentAddress != nil { return NativeProfileBindingPolicy.addressBoundVersion }
         return requiredPSK == nil ? NativeProfileBindingPolicy.requiredVersion : NativeProfileBindingPolicy.pskRequiredVersion
     }
@@ -105,7 +122,15 @@ struct ServerProfile: Codable, Equatable {
         }
         if let enrollmentAddress {
             guard enrollmentAddress.isValid(server: publicKey), routeMode == .split,
-                  !onDemand, requiredPSK == nil else { throw AgentConfigurationError.invalidProfileData }
+                  !onDemand, requiredPSK == nil, importedCredentialBinding == nil else {
+                throw AgentConfigurationError.invalidProfileData
+            }
+        }
+        if let importedCredentialBinding {
+            guard importedCredentialBinding.isValid(), routeMode == .split,
+                  !onDemand, requiredPSK == nil, enrollmentAddress == nil else {
+                throw AgentConfigurationError.invalidProfileData
+            }
         }
         // PacketTunnel resolves and pins safe numeric A/AAAA before installing split routes.
         guard !endpoint.isEmpty, !endpoint.contains(where: { $0.isWhitespace || $0.isNewline }),
@@ -154,6 +179,17 @@ struct ServerProfile: Codable, Equatable {
         let enrollmentAddress: EnrollmentAddressBinding
     }
 
+    private struct BoundPublicProfileV5: Encodable {
+        let version = 5
+        let source: String
+        let generationID: UUID
+        let publicKey: String
+        let clientPublicKey: String
+        let endpoint: String
+        let routeMode: String
+        let onDemand: Bool
+    }
+
     /// Binds the public profile stored by the app to the system VPN profile.
     /// Every target hashes the same validated JSON with sorted keys. The
     /// private WireGuard identity and optional PSK are never in this model.
@@ -168,7 +204,14 @@ struct ServerProfile: Codable, Equatable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let bytes: Data
-        if let enrollmentAddress = canonical.enrollmentAddress {
+        if let imported = canonical.importedCredentialBinding {
+            bytes = try encoder.encode(BoundPublicProfileV5(
+                source: ImportedCredentialBinding.source,
+                generationID: imported.generationID,
+                publicKey: canonical.publicKey, clientPublicKey: imported.clientPublicKey,
+                endpoint: canonical.endpoint, routeMode: canonical.routeMode.rawValue,
+                onDemand: canonical.onDemand))
+        } else if let enrollmentAddress = canonical.enrollmentAddress {
             bytes = try encoder.encode(BoundPublicProfileV4(
                 publicKey: canonical.publicKey, endpoint: canonical.endpoint,
                 routeMode: canonical.routeMode.rawValue, onDemand: canonical.onDemand,
