@@ -49,13 +49,7 @@ final class ImportedProfileBindingTests: XCTestCase {
         XCTAssertFalse(text.contains("requiredPSK"))
 
         var withPSK = imported
-        withPSK.requiredPSK = PeerPSKRequirement(
-            serverPublicKey: serverKey,
-            requestID: UUID(),
-            transactionID: UUID(),
-            rosterEpoch: UUID(),
-            revision: 1
-        )
+        withPSK.requiredPSK = PeerPSKRequirement(transactionID: UUID(), clientPublicKey: clientKey)
         XCTAssertThrowsError(try withPSK.validated())
 
         var withEnrollment = imported
