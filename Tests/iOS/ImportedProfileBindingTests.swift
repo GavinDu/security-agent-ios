@@ -74,6 +74,9 @@ final class ImportedProfileBindingTests: XCTestCase {
 
         let invalidClient = profile(clientPublicKey: "not-a-wireguard-key")
         XCTAssertThrowsError(try invalidClient.validated())
+
+        let reusedServerKey = profile(clientPublicKey: serverKey)
+        XCTAssertThrowsError(try reusedServerKey.validated())
     }
 
     func testV5MetadataIsRecognizedButCannotAuthorizeTunnelStartYet() throws {
