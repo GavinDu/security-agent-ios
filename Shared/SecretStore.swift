@@ -1567,24 +1567,31 @@ enum SharedKeychain {
                                         keychain: ImportedCredentialKeychainAdapter = SystemImportedCredentialKeychainAdapter()) throws {
         let lease = try acquireCredentialMutationLease()
         defer { withExtendedLifetime(lease) {} }
+        try Task.checkCancellation()
         try requireCredentialStartupClear()
         let record = try ImportedCredentialRecordPolicy.make(privateKey: privateKey, preSharedKey: preSharedKey,
             serverPublicKey: serverPublicKey, binding: binding)
         let bytes = try ImportedCredentialRecordPolicy.encode(record)
         let account = importedCredentialAccountPrefix + binding.generationID.uuidString.lowercased()
         let q = ImportedCredentialKeychainItemPolicy.attributes(baseQuery: try query(account), bytes: bytes)
-        switch keychain.add(q) {
-        case errSecSuccess:
-            return
-        case errSecDuplicateItem:
-            guard let existing = try readImportedCredentialRecord(account: account, keychain: keychain),
-                  try ImportedCredentialRecordPolicy.decode(existing, serverPublicKey: serverPublicKey,
-                    binding: binding).privateKey == privateKey else {
-                throw KeychainError.invalidSecret
-            }
-        case let status:
+        let status = keychain.add(q)
+        guard status == errSecSuccess || status == errSecDuplicateItem else {
             throw KeychainError.osStatus(status)
         }
+        // Both a fresh insert and duplicate replay require exact persisted
+        // readback. A partial/corrupt winner is quarantined by refusal; never
+        // repair it with an update or delete.
+        guard let existing = try readImportedCredentialRecord(account: account, keychain: keychain) else {
+            throw KeychainError.invalidSecret
+        }
+        let recovered = try ImportedCredentialRecordPolicy.decode(
+            existing, serverPublicKey: serverPublicKey, binding: binding
+        )
+        guard recovered.privateKey == privateKey, recovered.preSharedKey == preSharedKey else {
+            throw KeychainError.invalidSecret
+        }
+        try Task.checkCancellation()
+        try requireCredentialStartupClear()
     }
 
     /// Exact-generation read for the future typed PacketTunnel resolver.
