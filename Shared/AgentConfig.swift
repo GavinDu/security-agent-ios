@@ -127,8 +127,10 @@ struct ServerProfile: Codable, Equatable {
             }
         }
         if let importedCredentialBinding {
-            guard importedCredentialBinding.isValid(), routeMode == .split,
-                  !onDemand, requiredPSK == nil, enrollmentAddress == nil else {
+            guard importedCredentialBinding.isValid(),
+                  importedCredentialBinding.clientPublicKey != publicKey,
+                  routeMode == .split, !onDemand, requiredPSK == nil,
+                  enrollmentAddress == nil else {
                 throw AgentConfigurationError.invalidProfileData
             }
         }
