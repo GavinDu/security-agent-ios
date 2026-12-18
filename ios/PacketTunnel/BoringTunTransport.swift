@@ -6,17 +6,17 @@ import NetworkExtension
 /// the advanced legacy identity/PSK accounts.
 private enum ResolvedTunnelCredential {
     case legacy(privateKey: Data, preSharedKey: Data?)
-    case imported(generationID: UUID, privateKey: Data, preSharedKey: Data?)
+    case imported(privateKey: Data, preSharedKey: Data?)
 
     var privateKey: Data {
         switch self {
-        case .legacy(let key, _), .imported(_, let key, _): return key
+        case .legacy(let key, _),  .imported(let key, _): return key
         }
     }
 
     var preSharedKey: Data? {
         switch self {
-        case .legacy(_, let key), .imported(_, _, let key): return key
+        case .legacy(_, let key),  .imported(_, let key): return key
         }
     }
 }
@@ -180,7 +180,6 @@ final class BoringTunTransport {
                     privateKeyFor: binding, serverPublicKey: profile.publicKey
                 )
                 credential = .imported(
-                    generationID: binding.generationID,
                     privateKey: imported.privateKey,
                     preSharedKey: imported.preSharedKey
                 )
