@@ -6,24 +6,29 @@ import XCTest
 final class ImportedCredentialRecordPolicyTests: XCTestCase {
     private let generation = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
     private let privateKey = Data(repeating: 0x31, count: 32)
+    private let serverPublicKey = Data(repeating: 0x22, count: 32).base64EncodedString()
+    private let preSharedKey = Data(repeating: 0x44, count: 32)
 
-    private func binding(generationID: UUID? = nil, privateKey: Data? = nil) throws -> ImportedCredentialBinding {
+    private func binding(generationID: UUID? = nil, privateKey: Data? = nil,
+                         hasPreSharedKey: Bool = false) throws -> ImportedCredentialBinding {
         let key = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: privateKey ?? self.privateKey)
         return ImportedCredentialBinding(
             generationID: generationID ?? generation,
-            clientPublicKey: key.publicKey.rawRepresentation.base64EncodedString()
+            clientPublicKey: key.publicKey.rawRepresentation.base64EncodedString(),
+            hasPreSharedKey: hasPreSharedKey
         )
     }
 
     func testRecordRoundTripsOnlyForExactGenerationAndDerivedPublicKey() throws {
         let expected = try binding()
-        let record = try ImportedCredentialRecordPolicy.make(privateKey: privateKey, binding: expected)
+        let record = try ImportedCredentialRecordPolicy.make(privateKey: privateKey, preSharedKey: nil,
+            serverPublicKey: serverPublicKey, binding: expected)
         XCTAssertEqual(record.source, ImportedCredentialBinding.source)
         XCTAssertEqual(record.generationID, generation)
-        XCTAssertEqual(try ImportedCredentialRecordPolicy.validate(record, binding: expected), privateKey)
+        XCTAssertEqual(try ImportedCredentialRecordPolicy.validate(record, serverPublicKey: serverPublicKey, binding: expected), privateKey)
 
         let bytes = try ImportedCredentialRecordPolicy.encode(record)
-        XCTAssertEqual(try ImportedCredentialRecordPolicy.decode(bytes, binding: expected), privateKey)
+        XCTAssertEqual(try ImportedCredentialRecordPolicy.decode(bytes, serverPublicKey: serverPublicKey, binding: expected), privateKey)
         let encoded = String(decoding: bytes, as: UTF8.self)
         XCTAssertFalse(encoded.contains("iphone.privateKey"))
         XCTAssertFalse(encoded.contains("wireguard.preSharedKey"))
@@ -33,12 +38,13 @@ final class ImportedCredentialRecordPolicyTests: XCTestCase {
         let expected = try binding()
         let record = try ImportedCredentialRecordPolicy.make(privateKey: privateKey, binding: expected)
         XCTAssertThrowsError(try ImportedCredentialRecordPolicy.validate(
-            record, binding: try binding(generationID: UUID())
+            record, serverPublicKey: serverPublicKey, binding: try binding(generationID: UUID())
         ))
 
         let otherPrivate = Data(repeating: 0x32, count: 32)
         XCTAssertThrowsError(try ImportedCredentialRecordPolicy.make(
-            privateKey: privateKey, binding: try binding(privateKey: otherPrivate)
+            privateKey: privateKey, preSharedKey: nil, serverPublicKey: serverPublicKey,
+            binding: try binding(privateKey: otherPrivate)
         ))
     }
 
@@ -53,6 +59,22 @@ final class ImportedCredentialRecordPolicyTests: XCTestCase {
         XCTAssertThrowsError(try ImportedCredentialRecordPolicy.decode(Data("{}".utf8), binding: expected))
     }
 
+    func testOptionalPSKIsStoredAtomicallyAndBoundByPublicPresenceMarker() throws {
+        let withPSK = try binding(hasPreSharedKey: true)
+        let record = try ImportedCredentialRecordPolicy.make(privateKey: privateKey,
+            preSharedKey: preSharedKey, serverPublicKey: serverPublicKey, binding: withPSK)
+        let bytes = try ImportedCredentialRecordPolicy.encode(record)
+        let decoded = try ImportedCredentialRecordPolicy.decode(bytes,
+            serverPublicKey: serverPublicKey, binding: withPSK)
+        XCTAssertEqual(decoded.privateKey, privateKey)
+        XCTAssertEqual(decoded.preSharedKey, preSharedKey)
+
+        XCTAssertThrowsError(try ImportedCredentialRecordPolicy.make(privateKey: privateKey,
+            preSharedKey: preSharedKey, serverPublicKey: serverPublicKey, binding: try binding()))
+        XCTAssertThrowsError(try ImportedCredentialRecordPolicy.make(privateKey: privateKey,
+            preSharedKey: nil, serverPublicKey: serverPublicKey, binding: withPSK))
+    }
+
     func testTamperedStoredPrivateKeyCannotBeReturned() throws {
         let expected = try binding()
         let record = try ImportedCredentialRecordPolicy.make(privateKey: privateKey, binding: expected)
@@ -60,8 +82,9 @@ final class ImportedCredentialRecordPolicyTests: XCTestCase {
             source: record.source,
             generationID: record.generationID,
             clientPublicKey: record.clientPublicKey,
-            privateKey: Data(repeating: 0x32, count: 32)
+            privateKey: Data(repeating: 0x32, count: 32),
+            preSharedKey: nil
         )
-        XCTAssertThrowsError(try ImportedCredentialRecordPolicy.validate(tampered, binding: expected))
+        XCTAssertThrowsError(try ImportedCredentialRecordPolicy.validate(tampered, serverPublicKey: serverPublicKey, binding: expected))
     }
 }
