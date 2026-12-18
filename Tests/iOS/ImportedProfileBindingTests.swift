@@ -82,16 +82,26 @@ final class ImportedProfileBindingTests: XCTestCase {
         XCTAssertThrowsError(try reusedServerKey.validated())
     }
 
-    func testV5MetadataIsRecognizedButCannotAuthorizeTunnelStartYet() throws {
+    func testV5MetadataAuthorizesOnlyExactV5DigestBinding() throws {
         let digest = try profile().publicProfileDigest()
         let metadata = NativeProfileBindingPolicy.metadata(
             for: digest, version: NativeProfileBindingPolicy.importedCredentialVersion
         )
         XCTAssertTrue(NativeProfileBindingPolicy.requiresImportedCredential(metadata: metadata))
-        XCTAssertFalse(NativeProfileBindingPolicy.allowsStart(
+        XCTAssertTrue(NativeProfileBindingPolicy.allowsStart(
             metadata: metadata,
             profileDigest: digest,
             expectedVersion: NativeProfileBindingPolicy.importedCredentialVersion
+        ))
+        XCTAssertFalse(NativeProfileBindingPolicy.allowsStart(
+            metadata: metadata,
+            profileDigest: digest,
+            expectedVersion: NativeProfileBindingPolicy.addressBoundVersion
+        ))
+        XCTAssertFalse(NativeProfileBindingPolicy.allowsStart(
+            metadata: metadata,
+            profileDigest: digest,
+            expectedVersion: 99
         ))
     }
 }
